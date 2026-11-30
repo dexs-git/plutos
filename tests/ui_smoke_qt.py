@@ -19,6 +19,8 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication([])
 win = app_main.MainWindow()
+win.sync_cfg.check_updates = False
+app_main.update_check.fetch_latest = lambda *a, **k: None
 store = win.store
 today = datetime.date.today()
 cats = store.list_categories()

@@ -11,10 +11,15 @@ for var in ("HOME", "XDG_DATA_HOME"):
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "gtk"))
 sys.argv = ["plutos"]
 
+import faulthandler  # noqa: E402
+faulthandler.dump_traceback_later(120, exit=True)
 import main as app_main  # noqa: E402
 from gi.repository import Gtk  # noqa: E402
 
 win = app_main.MainWindow()
+# Kein Netzwerk im Test: Ein gefundenes Update öffnet einen modalen Dialog und würde die Schleife blockieren.
+win.sync_cfg.check_updates = False
+app_main.update_check.fetch_latest = lambda *a, **k: None
 store = win.store
 today = datetime.date.today()
 cats = store.list_categories()

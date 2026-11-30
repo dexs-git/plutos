@@ -12,7 +12,10 @@ Je nach Installationsart:
   * Alles andere: nur Hinweis auf die Download-Seite.
 
 Es werden nur Dateien von github.com geladen; die Datenbank wird nie angefasst.
+Liegt dem Release eine Datei ``SHA256SUMS`` bei, wird jede geladene Datei vor
+der Installation damit geprüft; bei Abweichung bricht das Update ab.
 """
+import hashlib
 import io
 import os
 import re
@@ -22,6 +25,7 @@ import sys
 import tarfile
 import tempfile
 import urllib.request
+import zipfile
 
 REPO = "dexs-git/plutos"
 MAX_BYTES = 300 * 1024 * 1024
@@ -113,6 +117,54 @@ def download(url, dest, progress=None, opener=None):
         raise UpdateError(f"Download fehlgeschlagen: {exc}") from exc
 
 
+def parse_checksums(text):
+    """Liest eine SHA256SUMS-Datei ("<hash>  <name>" je Zeile) -> {name: hash}."""
+    sums = {}
+    for line in text.splitlines():
+        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$", line)
+        if m:
+            sums[os.path.basename(m.group(2))] = m.group(1).lower()
+    return sums
+
+
+def fetch_checksums(release, opener=None):
+    """Prüfsummen des Releases oder None, wenn es keine SHA256SUMS-Datei gibt."""
+    asset = next((a for a in release.get("assets") or [] if a.get("name") == "SHA256SUMS"), None)
+    if not asset:
+        return None
+    try:
+        with _open(asset["url"], opener) as response:
+            return parse_checksums(response.read(1024 * 1024).decode("utf-8", "replace"))
+    except UpdateError:
+        raise
+    except Exception as exc:
+        raise UpdateError(f"Prüfsummen konnten nicht geladen werden: {exc}") from exc
+
+
+def verify_file(path, name, sums):
+    """True = Prüfsumme stimmt; False = es gibt keine Prüfsummen (älteres Release);
+    bei Abweichung oder fehlendem Eintrag UpdateError."""
+    if sums is None:
+        return False
+    expected = sums.get(name)
+    if not expected:
+        raise UpdateError(f"Für {name} gibt es keine Prüfsumme – Update abgebrochen")
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != expected:
+        raise UpdateError(f"Die Prüfsumme von {name} stimmt nicht – Update abgebrochen")
+    return True
+
+
+def download_verified(release, asset, dest, progress=None, opener=None):
+    """Lädt ein Release-Asset und prüft es gegen SHA256SUMS (wenn vorhanden)."""
+    sums = fetch_checksums(release, opener)
+    download(asset["url"], dest, progress, opener)
+    return verify_file(dest, asset["name"], sums)
+
+
 def _stamp_version(source, tag):
     version = tag.lstrip("vV")
     stamped, n = re.subn(r'(?m)^APP_VERSION = .*$', f'APP_VERSION = "{version}"', source)
@@ -133,6 +185,23 @@ def read_source_files(archive_path, flavor):
                         and not parts[2].startswith("."):
                     files[parts[2]] = tar.extractfile(member).read().decode("utf-8")
     except (tarfile.TarError, OSError, UnicodeDecodeError) as exc:
+        raise UpdateError(f"Das heruntergeladene Paket ist unlesbar: {exc}") from exc
+    return files
+
+
+def read_source_zip(archive_path):
+    """Liest die .py-Dateien aus dem Release-Paket (plutos-qt.zip / plutos-linux.zip):
+    <ordner>/<datei>.py."""
+    files = {}
+    try:
+        with zipfile.ZipFile(archive_path) as zf:
+            for info in zf.infolist():
+                parts = info.filename.split("/")
+                if len(parts) == 2 and parts[1].endswith(".py") and not parts[1].startswith("."):
+                    if info.file_size > 5 * 1024 * 1024:
+                        raise UpdateError("Eine Datei im Paket ist ungewöhnlich groß – Abbruch")
+                    files[parts[1]] = zf.read(info).decode("utf-8")
+    except (zipfile.BadZipFile, OSError, UnicodeDecodeError) as exc:
         raise UpdateError(f"Das heruntergeladene Paket ist unlesbar: {exc}") from exc
     return files
 
@@ -186,13 +255,21 @@ def update_source(release, flavor=None, directory=None, progress=None, opener=No
         raise UpdateError("Unerwartete Versionsbezeichnung")
     flavor = flavor or variant()
     directory = directory or app_dir()
+    asset_name = "plutos-qt.zip" if flavor == "qt" else "plutos-linux.zip"
+    asset = next((a for a in release.get("assets") or [] if a.get("name") == asset_name), None)
+    verified = False
     with tempfile.TemporaryDirectory(prefix="plutos-update-") as tmp:
-        archive = os.path.join(tmp, "source.tar.gz")
-        download(f"https://github.com/{REPO}/archive/refs/tags/{tag}.tar.gz",
-                 archive, progress, opener)
-        files = read_source_files(archive, flavor)
+        if asset:   # bevorzugt: das Release-Paket (mit Prüfsumme und fertiger Versionsnummer)
+            archive = os.path.join(tmp, asset_name)
+            verified = download_verified(release, asset, archive, progress, opener)
+            files = read_source_zip(archive)
+        else:       # ältere Releases: Quellcode-Archiv des Tags
+            archive = os.path.join(tmp, "source.tar.gz")
+            download(f"https://github.com/{REPO}/archive/refs/tags/{tag}.tar.gz",
+                     archive, progress, opener)
+            files = read_source_files(archive, flavor)
         names = apply_source_files(files, tag, directory)
-    return {"restart": True, "files": names}
+    return {"restart": True, "files": names, "verified": verified}
 
 
 def update_appimage(release, progress=None, opener=None, environ=None):
@@ -203,7 +280,7 @@ def update_appimage(release, progress=None, opener=None, environ=None):
     target = environ["APPIMAGE"]
     tmp = target + ".new"
     try:
-        download(asset["url"], tmp, progress, opener)
+        verified = download_verified(release, asset, tmp, progress, opener)
         os.chmod(tmp, 0o755)
         os.replace(tmp, target)
     except OSError as exc:
@@ -211,7 +288,7 @@ def update_appimage(release, progress=None, opener=None, environ=None):
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
-    return {"restart": True, "restart_command": [target]}
+    return {"restart": True, "restart_command": [target], "verified": verified}
 
 
 def update_windows(release, progress=None, opener=None):
@@ -219,10 +296,10 @@ def update_windows(release, progress=None, opener=None):
     if not asset:
         raise UpdateError("Im Release gibt es keinen Windows-Installer")
     dest = os.path.join(tempfile.gettempdir(), asset["name"])
-    download(asset["url"], dest, progress, opener)
+    verified = download_verified(release, asset, dest, progress, opener)
     flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     subprocess.Popen([dest, "/SILENT", "/CLOSEAPPLICATIONS"], creationflags=flags, close_fds=True)
-    return {"restart": False, "quit": True}
+    return {"restart": False, "quit": True, "verified": verified}
 
 
 def update_macos(release, progress=None, opener=None):
@@ -232,9 +309,9 @@ def update_macos(release, progress=None, opener=None):
     folder = os.path.join(os.path.expanduser("~"), "Downloads")
     os.makedirs(folder, exist_ok=True)
     dest = os.path.join(folder, asset["name"])
-    download(asset["url"], dest, progress, opener)
+    verified = download_verified(release, asset, dest, progress, opener)
     subprocess.Popen(["open", dest])
-    return {"restart": False, "manual": dest}
+    return {"restart": False, "manual": dest, "verified": verified}
 
 
 def apply_update(release, progress=None, opener=None):

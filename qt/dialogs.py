@@ -537,9 +537,9 @@ class BudgetDialog(QDialog):
 
 
 class GoalDialog(QDialog):
-    def __init__(self, parent):
+    def __init__(self, parent, goal=None):
         super().__init__(parent)
-        self.setWindowTitle(tr('Sparziel hinzufügen'))
+        self.setWindowTitle(tr('Sparziel bearbeiten') if goal else tr('Sparziel hinzufügen'))
 
         layout = QVBoxLayout(self)
         grid = QGridLayout()
@@ -568,6 +568,13 @@ class GoalDialog(QDialog):
         self.date_edit.setDate(QDate.currentDate().addYears(1))
         self.date_edit.setEnabled(False)
         grid.addWidget(self.date_edit, 3, 1)
+        if goal is not None:  # Bearbeiten: Name bleibt (z. B. „Notgroschen“ wird per Name gefunden)
+            self.name_edit.setText(goal["name"])
+            self.name_edit.setEnabled(False)
+            self.amount_spin.setValue(goal["target_amount"])
+            if goal["target_date"]:
+                self.date_edit.setDate(QDate.fromString(goal["target_date"], "yyyy-MM-dd"))
+                self.no_date_check.setChecked(False)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
@@ -628,7 +635,7 @@ class ContributionDialog(QDialog):
 
 
 class CategoryEditDialog(QDialog):
-    def __init__(self, parent, name="", icon="", edit_mode=False):
+    def __init__(self, parent, name="", icon="", edit_mode=False, is_savings=False):
         super().__init__(parent)
         self.setWindowTitle(tr('Kategorie bearbeiten') if edit_mode else tr('Kategorie hinzufügen'))
         self.edit_mode = edit_mode
@@ -669,6 +676,11 @@ class CategoryEditDialog(QDialog):
         else:
             self.kind_combo = None
 
+        self.savings_check = QCheckBox(tr('Zählt als Sparen (keine Ausgabe in Saldo und Auswertungen)'))
+        self.savings_check.setToolTip(tr('Für Kategorien wie „ETF-Sparplan“ oder „Tagesgeld“: Das Geld ist nicht weg, sondern angelegt. Die Buchung senkt den Kontostand, zählt aber nicht als Ausgabe.'))
+        self.savings_check.setChecked(bool(is_savings))
+        layout.addWidget(self.savings_check)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -679,7 +691,7 @@ class CategoryEditDialog(QDialog):
         icon = self.icon_edit.text().strip() or "💶"
         if not name:
             return None
-        data = {"name": name, "icon": icon}
+        data = {"name": name, "icon": icon, "is_savings": self.savings_check.isChecked()}
         if self.kind_combo is not None:
             data["kind"] = self.kind_combo.currentData()
         return data
@@ -736,8 +748,10 @@ class CategoryManagerDialog(QDialog):
             icon_item.setData(Qt.UserRole, c["id"])
             self.table.setItem(row, 0, icon_item)
             self.table.setItem(row, 1, QTableWidgetItem(c["name"]))
-            self.table.setItem(row, 2, QTableWidgetItem(
-                tr('Einnahme') if c["kind"] == "einnahme" else tr('Ausgabe')))
+            kind_text = tr('Einnahme') if c["kind"] == "einnahme" else tr('Ausgabe')
+            if c["is_savings"]:
+                kind_text += " · " + tr('Sparen')
+            self.table.setItem(row, 2, QTableWidgetItem(kind_text))
 
     def _selected_category(self):
         row = self.table.currentRow()
@@ -754,19 +768,22 @@ class CategoryManagerDialog(QDialog):
         if dialog.exec() == QDialog.Accepted:
             data = dialog.get_data()
             if data:
-                self.store.add_category(data["name"], data["kind"], data["icon"])
+                self.store.add_category(data["name"], data["kind"], data["icon"],
+                                        is_savings=data["is_savings"])
                 self._refresh()
 
     def _on_edit(self):
         selected = self._selected_category()
         if not selected:
             return
+        current = next((c for c in self.store.list_categories() if c["id"] == selected["id"]), None)
         dialog = CategoryEditDialog(self, name=selected["name"], icon=selected["icon"],
-                                     edit_mode=True)
+                                     edit_mode=True, is_savings=bool(current and current["is_savings"]))
         if dialog.exec() == QDialog.Accepted:
             data = dialog.get_data()
             if data:
                 self.store.update_category(selected["id"], data["name"], data["icon"])
+                self.store.set_category_savings(selected["id"], data["is_savings"])
                 self._refresh()
 
     def _on_delete(self):
@@ -1344,3 +1361,85 @@ class ImportReviewDialog(QDialog):
             self.deleted += 1
         self.ids = [i for i in self.ids if self.store.get_transaction(i) is not None]
         self._refresh()
+
+
+class CsvImportDialog(QDialog):
+    """Vorschau und Spaltenzuordnung für den CSV-Import (z. B. Bank-Export)."""
+
+    FIELDS = (
+        ("date", 'Datum *'), ("amount", 'Betrag'), ("debit", 'Soll (Ausgang)'),
+        ("credit", 'Haben (Eingang)'), ("description", 'Verwendungszweck'),
+        ("payee", 'Empfänger / Auftraggeber'), ("category", 'Kategorie'),
+    )
+
+    def __init__(self, parent, store, path):
+        super().__init__(parent)
+        self.store = store
+        self.path = path
+        self.setWindowTitle(tr('CSV-Import'))
+        self.setMinimumWidth(720)
+        layout = QVBoxLayout(self)
+
+        self.info_label = QLabel()
+        self.info_label.setWordWrap(True)
+        layout.addWidget(self.info_label)
+
+        grid = QGridLayout()
+        layout.addLayout(grid)
+        pre = store.csv_preview(path)
+        self.combos = {}
+        for row, (field, label) in enumerate(self.FIELDS):
+            grid.addWidget(QLabel(tr(label)), row // 2, (row % 2) * 2)
+            combo = QComboBox()
+            combo.addItem(tr('– keine –'), "")
+            for header in pre["headers"]:
+                combo.addItem(header, header)
+            index = combo.findData(pre["mapping"].get(field, ""))
+            combo.setCurrentIndex(max(0, index))
+            combo.currentIndexChanged.connect(self._update_preview)
+            grid.addWidget(combo, row // 2, (row % 2) * 2 + 1)
+            self.combos[field] = combo
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels([tr('Datum'), tr('Betrag'), tr('Beschreibung')])
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setMinimumHeight(220)
+        layout.addWidget(self.table)
+
+        self.remember_check = QCheckBox(tr('Zuordnung für Dateien mit diesen Spalten merken'))
+        self.remember_check.setChecked(True)
+        layout.addWidget(self.remember_check)
+
+        note = QLabel(tr('Bereits vorhandene Buchungen werden nicht doppelt angelegt. Die Kategorie kommt aus deinen Kategorie-Regeln oder einfachen Standard-Stichwörtern; sonst „Sonstige …“.'))
+        note.setWordWrap(True)
+        note.setObjectName("kpiSub")
+        layout.addWidget(note)
+
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        self._pre = pre
+        self._update_preview()
+
+    def get_mapping(self):
+        return {field: combo.currentData() for field, combo in self.combos.items() if combo.currentData()}
+
+    def remember(self):
+        return self.remember_check.isChecked()
+
+    def _update_preview(self):
+        pre = self.store.csv_preview(self.path, mapping=self.get_mapping())
+        note = tr('{0} Datenzeilen · Trennzeichen „{1}“ · Zeichensatz {2}').format(
+            pre["total_rows"], "TAB" if pre["delimiter"] == "\t" else pre["delimiter"], pre["encoding"])
+        if self._pre["profile_used"]:
+            note += "\n" + tr('Gespeicherte Zuordnung für diese Spaltenüberschriften wird verwendet.')
+        self.info_label.setText(note)
+        self.table.setRowCount(len(pre["rows"]))
+        for i, row in enumerate(pre["rows"]):
+            date_text = datetime.date.fromisoformat(row["date"]).strftime("%d.%m.%Y") if row["date"] else "?"
+            amount_text = fmt_amount(row["amount"]) if row["amount"] is not None else "?"
+            for col, text in enumerate((date_text, amount_text, row["description"])):
+                self.table.setItem(i, col, QTableWidgetItem(text))
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(bool(pre["ok"]))

@@ -22,8 +22,23 @@ jobs:
       - run: pip install pytest
       - run: python -m pytest tests -q
 
+  # Startet beide Oberflächen ohne Bildschirm und öffnet jeden Tab, bevor etwas gebaut wird.
+  ui-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libxcb-cursor0 libxkbcommon-x11-0 libegl1 libgl1 \
+            gir1.2-gtk-3.0 python3-gi python3-gi-cairo
+      - run: pip install pytest -r qt/requirements.txt
+      - run: python -m pytest tests/test_ui_smoke.py -q -rs
+
   linux:
-    needs: tests
+    needs: [tests, ui-smoke]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -47,7 +62,7 @@ jobs:
           path: dist/*.AppImage
 
   linux-gtk:
-    needs: tests
+    needs: [tests, ui-smoke]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -70,7 +85,7 @@ jobs:
           path: dist/*.zip
 
   macos:
-    needs: tests
+    needs: [tests, ui-smoke]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -105,7 +120,7 @@ jobs:
           path: dist/*.dmg
 
   windows:
-    needs: tests
+    needs: [tests, ui-smoke]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -159,6 +174,12 @@ jobs:
           cp -r qt plutos-qt
           find plutos-qt -name __pycache__ -prune -exec rm -rf {} +
           zip -r artifacts/plutos-qt.zip plutos-qt
+      # Prüfsummen aller Dateien – das Selbst-Update in Plutos vergleicht sie vor der Installation.
+      - name: Prüfsummen erzeugen
+        run: |
+          cd artifacts
+          sha256sum $(ls | grep -v '^SHA256SUMS$') > SHA256SUMS
+          cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*

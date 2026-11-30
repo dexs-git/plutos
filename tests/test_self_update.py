@@ -181,7 +181,7 @@ def test_windows_update_downloads_and_starts_installer(su, tmp_path, monkeypatch
     monkeypatch.setattr(su.tempfile, "gettempdir", lambda: str(tmp_path))
     rel = {"tag": "v1.3.0", "assets": [{"name": "Plutos-v1.3.0-Setup.exe", "url": "https://x/s.exe"}]}
     res = su.update_windows(rel, opener=_opener(b"MZ-installer"))
-    assert res == {"restart": False, "quit": True}
+    assert res == {"restart": False, "quit": True, "verified": False}
     assert (tmp_path / "Plutos-v1.3.0-Setup.exe").read_bytes() == b"MZ-installer"
     assert started[0][0].endswith("Plutos-v1.3.0-Setup.exe") and "/SILENT" in started[0]
     with pytest.raises(su.UpdateError):
@@ -208,3 +208,78 @@ def test_apply_update_dispatch_and_restart_command(su, tmp_path, monkeypatch):
     assert su.apply_update({"tag": "v1.3.0"})["mode"] == "source"
     assert su.restart_command({"restart_command": ["/x/Plutos.AppImage"]}) == ["/x/Plutos.AppImage"]
     assert su.restart_command()[0] == su.sys.executable
+
+
+# -- Prüfsummen und Release-Pakete -------------------------------------------------
+
+import hashlib
+import zipfile
+
+
+def _zip(entries):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, text in entries.items():
+            zf.writestr(name, text)
+    return buf.getvalue()
+
+
+def _multi_opener(routes):
+    def opener(request, timeout=None):
+        return _Resp(routes[request.full_url])
+    return opener
+
+
+def _sums(**files):
+    return "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()).encode()
+
+
+def test_parse_checksums(su):
+    text = ("a" * 64) + "  plutos-qt.zip\n" + ("b" * 64) + " *Plutos.AppImage\nMüll\n"
+    assert su.parse_checksums(text) == {"plutos-qt.zip": "a" * 64, "Plutos.AppImage": "b" * 64}
+
+
+def test_source_update_from_release_zip_with_checksum(su, tmp_path):
+    package = _zip({"plutos-qt/main.py": "print('neu')\n", "plutos-qt/db.py": "X = 2\n",
+                    "plutos-qt/version.py": 'APP_VERSION = "1.3.0"\n', "plutos-qt/install.sh": "echo"})
+    release = {"tag": "v1.3.0", "assets": [
+        {"name": "plutos-qt.zip", "url": "https://x/plutos-qt.zip"},
+        {"name": "SHA256SUMS", "url": "https://x/SHA256SUMS"}]}
+    routes = {"https://x/plutos-qt.zip": package, "https://x/SHA256SUMS": _sums(**{"plutos-qt.zip": package})}
+    res = su.update_source(release, flavor="qt", directory=str(tmp_path), opener=_multi_opener(routes))
+    assert res["verified"] is True and sorted(res["files"]) == ["db.py", "main.py", "version.py"]
+    assert (tmp_path / "main.py").read_text() == "print('neu')\n"
+    assert not (tmp_path / "install.sh").exists()
+
+
+def test_checksum_mismatch_aborts_without_changes(su, tmp_path):
+    (tmp_path / "main.py").write_text("print('alt')\n")
+    package = _zip({"plutos-qt/main.py": "print('boese')\n", "plutos-qt/db.py": "X = 2\n",
+                    "plutos-qt/version.py": 'APP_VERSION = "1"\n'})
+    release = {"tag": "v1.3.0", "assets": [
+        {"name": "plutos-qt.zip", "url": "https://x/plutos-qt.zip"},
+        {"name": "SHA256SUMS", "url": "https://x/SHA256SUMS"}]}
+    routes = {"https://x/plutos-qt.zip": package,
+              "https://x/SHA256SUMS": _sums(**{"plutos-qt.zip": b"etwas anderes"})}
+    with pytest.raises(su.UpdateError, match="Prüfsumme"):
+        su.update_source(release, flavor="qt", directory=str(tmp_path), opener=_multi_opener(routes))
+    assert (tmp_path / "main.py").read_text() == "print('alt')\n"
+    routes["https://x/SHA256SUMS"] = _sums(**{"anderes.zip": package})
+    with pytest.raises(su.UpdateError, match="keine Prüfsumme"):
+        su.update_source(release, flavor="qt", directory=str(tmp_path), opener=_multi_opener(routes))
+
+
+def test_appimage_checksum_mismatch_keeps_old_file(su, tmp_path):
+    image = tmp_path / "Plutos.AppImage"
+    image.write_bytes(b"alt")
+    release = {"tag": "v1.3.0", "assets": [
+        {"name": "Plutos-v1.3.0.AppImage", "url": "https://x/a.AppImage"},
+        {"name": "SHA256SUMS", "url": "https://x/SHA256SUMS"}]}
+    routes = {"https://x/a.AppImage": b"neu", "https://x/SHA256SUMS": _sums(**{"Plutos-v1.3.0.AppImage": b"x"})}
+    with pytest.raises(su.UpdateError):
+        su.update_appimage(release, opener=_multi_opener(routes), environ={"APPIMAGE": str(image)})
+    assert image.read_bytes() == b"alt" and not (tmp_path / "Plutos.AppImage.new").exists()
+    routes["https://x/SHA256SUMS"] = _sums(**{"Plutos-v1.3.0.AppImage": b"neu"})
+    assert su.update_appimage(release, opener=_multi_opener(routes),
+                              environ={"APPIMAGE": str(image)})["verified"] is True
+    assert image.read_bytes() == b"neu"

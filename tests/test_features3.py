@@ -474,3 +474,125 @@ def test_backup_label_and_low_history_hint(store):
     store.add_transaction((today - datetime.timedelta(days=40)).isoformat(), -10.0, food, "alt")
     pc = store.payday_cycle(today)
     assert not pc["low_history"] and pc["history_days"] == 30
+
+
+# -- CSV-Import von Bankkonten ------------------------------------------------------
+
+BANK_CSV = (
+    "Umsatzanzeige;Stand 29.11.2026\n"
+    "Konto;DE12 3456 7890 0000 0000 00\n"
+    "\n"
+    "Buchungstag;Wertstellung;Buchungstext;Beguenstigter/Zahlungspflichtiger;Verwendungszweck;Soll;Haben\n"
+    "02.11.2026;02.11.2026;LASTSCHRIFT;REWE Markt GmbH;Einkauf Bäckerei;45,20;\n"
+    "03.11.2026;03.11.2026;GUTSCHRIFT;Müller GmbH;Gehalt November;;2.400,00\n"
+    "05.11.2026;05.11.2026;LASTSCHRIFT;Unbekannt AG;Irgendwas;12,00;\n"
+)
+
+
+def _bank_file(tmp_path, text=BANK_CSV, encoding="cp1252"):
+    path = tmp_path / "umsaetze.csv"
+    path.write_bytes(text.encode(encoding))
+    return str(path)
+
+
+def test_csv_bank_export_with_preamble_cp1252_and_soll_haben(store, tmp_path):
+    path = _bank_file(tmp_path)
+    data = store.csv_read(path)
+    assert data["encoding"] == "cp1252" and data["delimiter"] == ";"
+    assert data["headers"][0] == "Buchungstag" and len(data["rows"]) == 3
+    pre = store.csv_preview(path)
+    assert pre["ok"] and pre["mapping"]["debit"] == "Soll" and pre["mapping"]["credit"] == "Haben"
+    assert pre["rows"][0]["amount"] == -45.2 and pre["rows"][1]["amount"] == 2400.0
+    assert "Bäckerei" in pre["rows"][0]["description"]
+    res = store.import_transactions_csv(path)
+    assert res["imported"] == 3 and res["skipped"] == 0
+    rows = {r["description"]: r for r in store.list_transactions()}
+    assert any(abs(r["amount"] + 45.2) < 0.001 and r["category_name"] == "Lebensmittel" for r in rows.values())
+    assert any(abs(r["amount"] - 2400) < 0.001 and r["category_name"] == "Gehalt" for r in rows.values())
+    assert store.import_transactions_csv(path)["duplicates"] == 3       # zweiter Import: nichts doppelt
+
+
+def test_csv_user_rules_beat_defaults_and_profile_is_remembered(store, tmp_path):
+    path = _bank_file(tmp_path)
+    cat = _cat(store, "Bäcker & Co")
+    store.add_category_rule("Bäckerei", cat)
+    res = store.import_transactions_csv(path)
+    assert res["by_rule"] == 1
+    assert any(r["category_name"] == "Bäcker & Co" for r in store.list_transactions())
+
+    # eigene Zuordnung für andere Überschriften merken
+    other = tmp_path / "x.csv"
+    other.write_text("Tag;Wieviel;Wofür\n01.12.2026;-9,99;Kaffee\n", encoding="utf-8")
+    assert not store.csv_preview(str(other))["ok"]
+    mapping = {"date": "Tag", "amount": "Wieviel", "description": "Wofür"}
+    res = store.import_transactions_csv(str(other), mapping=mapping, remember=True)
+    assert res["imported"] == 1
+    again = tmp_path / "y.csv"
+    again.write_text("Tag;Wieviel;Wofür\n02.12.2026;-5,00;Tee\n", encoding="utf-8")
+    pre = store.csv_preview(str(again))
+    assert pre["ok"] and pre["profile_used"]
+    assert store.import_transactions_csv(str(again))["imported"] == 1
+
+
+def test_csv_sign_column_and_comma_delimiter(store, tmp_path):
+    path = tmp_path / "s.csv"
+    path.write_text('Date,Amount,S/H,Description\n2026-11-01,"1,234.50",S,Miete\n2026-11-02,20.00,H,Erstattung\n',
+                    encoding="utf-8")
+    res = store.import_transactions_csv(str(path))
+    assert res["imported"] == 2
+    amounts = sorted(r["amount"] for r in store.list_transactions())
+    assert amounts == [-1234.5, 20.0]
+
+
+# -- Sparziel-Planung, Notgroschen-Reichweite, Sparen-Kategorie --------------------
+
+def _goal_row(store, goal_id):
+    return next(g for g in store.list_goals() if g["id"] == goal_id)
+
+
+def test_goal_plan_with_and_without_target_date(store):
+    today = datetime.date(2026, 11, 30)
+    gid = store.add_goal("Urlaub", 1200.0, "2027-05-30")            # 6 Monate
+    plan = store.goal_plan(_goal_row(store, gid), today)
+    assert plan["status"] is None or plan["status"] == "needed"
+    assert plan["needed"] == pytest.approx(200.0, abs=3.0) and plan["pace"] is None
+    store.add_contribution(gid, "2026-11-20", 300.0, create_transaction=False, goal_name="Urlaub")
+    plan = store.goal_plan(_goal_row(store, gid), today)
+    assert plan["remaining"] == 900.0 and plan["pace"] == 300.0
+    assert plan["status"] == "on_track" and plan["eta_months"] == 3
+    store.update_goal(gid, 5000.0, "2027-05-30")
+    assert store.goal_plan(_goal_row(store, gid), today)["status"] == "behind"
+    store.update_goal(gid, 5000.0, None)                             # Zieldatum entfernen
+    plan = store.goal_plan(_goal_row(store, gid), today)
+    assert _goal_row(store, gid)["target_date"] is None
+    assert plan["status"] is None and plan["needed"] is None and plan["eta_months"] == 16
+    store.update_goal(gid, 5000.0, "2026-10-01")
+    assert store.goal_plan(_goal_row(store, gid), today)["status"] == "overdue"
+    store.update_goal(gid, 100.0, None)
+    assert store.goal_plan(_goal_row(store, gid), today)["status"] == "done"
+
+
+def test_emergency_coverage_and_fixed_costs_ignore_savings(store):
+    today = datetime.date.today()
+    assert store.emergency_coverage() is None
+    rent = _cat(store, "Miete")
+    etf = _cat(store, "ETF-Sparplan")
+    store.set_category_savings(etf, True)
+    store.add_recurring_template(rent, -800.0, "Miete", "monatlich", "2026-01-01")
+    store.add_recurring_template(etf, -200.0, "ETF", "monatlich", "2026-01-01")
+    assert store.estimate_monthly_fixed_costs() == 800.0               # Sparplan zählt nicht als Fixkosten
+    gid = store.add_goal("Notgroschen", 4000.0, None)
+    store.add_contribution(gid, today.isoformat(), 2400.0, create_transaction=False, goal_name="Notgroschen")
+    cov = store.emergency_coverage()
+    assert cov["amount"] == 2400.0 and cov["fixed_months"] == 3.0
+    food = _cat(store, "Essen")
+    store.set_starting_balance(1000.0, (today - datetime.timedelta(days=60)).isoformat())
+    for i in range(0, 60, 2):
+        store.add_transaction((today - datetime.timedelta(days=i)).isoformat(), -30.0, food, "x")
+    cov = store.emergency_coverage()
+    assert cov["avg_total"] and cov["total_months"] and cov["total_months"] > 0
+
+
+def test_add_category_with_savings_flag(store):
+    store.add_category("Tagesgeld", "ausgabe", "💰", is_savings=True)
+    assert next(c for c in store.list_categories() if c["name"] == "Tagesgeld")["is_savings"] == 1

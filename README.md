@@ -89,12 +89,24 @@ Datenbank-Logik teilen:
   nicht zu Ausgaben, Saldo, Ausgabentempo, Zahltag-Zyklus, Monats-/Jahresabschluss und Berichten.
   Die Markierung hängt an der Kategorie, nicht am Namen – Umbenennen ist möglich.
   Das Girokonto sinkt trotzdem, und mit Notgroschen-Unterkonto bleibt das Gesamtvermögen korrekt
+- **Eigene Sparkategorien**: Im Kategorie-Dialog lässt sich „Zählt als Sparen“ ankreuzen
+  (z. B. „ETF-Sparplan“) – solche Buchungen senken den Kontostand, zählen aber nicht als Ausgabe
+  und nicht als Fixkosten
+- **Sparziele mit optionalem Zieldatum**: Mit Datum zeigt die Tabelle, wie viel pro Monat nötig ist
+  und ob dein bisheriges Spartempo reicht; ohne Datum, wie lange es beim bisherigen Tempo dauert.
+  Zielbetrag und Datum lassen sich über „Bearbeiten“ ändern oder entfernen
+- **Notgroschen-Reichweite**: Die Übersicht zeigt, für wie viele Monate Fixkosten der Notgroschen
+  reicht (in der Finanzplanung zusätzlich bezogen auf deine durchschnittlichen Gesamtausgaben)
+- **CSV-Import vom Bankkonto**: Zeichensatz, Trennzeichen und Kopfzeile (auch mit Vorspann) werden
+  erkannt, Beträge dürfen auf „Soll“/„Haben“ verteilt sein. Ein Dialog zeigt eine Vorschau und lässt
+  die Spalten zuordnen; die Zuordnung wird für Dateien mit gleichen Überschriften gemerkt.
+  Kategorien kommen aus deinen Kategorie-Regeln, Duplikate werden übersprungen
 - **Selbst-Update**: Findet Plutos beim Start eine neuere Version auf GitHub, genügt ein
   Klick auf „Jetzt aktualisieren“. Bei der Installation per Skript werden die
   Programmdateien des Release geladen, auf Fehler geprüft und ersetzt (die alten bleiben in
   `.update-backup`), danach startet Plutos neu; beim AppImage wird die Datei ersetzt, unter
   Windows startet der neue Installer, unter macOS öffnet sich das neue dmg. Deine Daten
-  bleiben unberührt und werden vorher automatisch gesichert (Ordner `backups`). Abschaltbar unter „Export / Import“.
+  bleiben unberührt und werden vorher automatisch gesichert (Ordner `backups`). Ist dem Release eine `SHA256SUMS`-Datei beigelegt, wird jeder Download vorher damit geprüft. Abschaltbar unter „Export / Import“.
 - **Auswertungszeitraum** (Finanzplanung → Zahltag): Standard ist der Kalendermonat.
   Wer „Zahltag-Zyklus“ wählt, bekommt Ausgabentempo, Monatsabschluss, Budgets,
   Auswertungen und PDF-Bericht von Zahltag zu Zahltag (z. B. 15.10.–14.11.).

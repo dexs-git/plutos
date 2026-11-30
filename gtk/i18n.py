@@ -1340,3 +1340,48 @@ EN.update({
     'Die Sicherung der Datenbank vor dem Update ist fehlgeschlagen – das Update wurde nicht gestartet. ({0})':
         'Backing up the database before the update failed – the update was not started. ({0})',
 })
+
+EN.update({
+    '\n    <b><font color="#d8dee9">Hinweise</font></b><br>\n    <b><font color="#c8ced6">Zahl unter dem Tag</font></b>\n    <font color="#aeb6c0"> – Saldo aller Buchungen dieses Tages</font><br>\n    <b><font color="#c8ced6">Einfachklick</font></b>\n    <font color="#aeb6c0"> – Buchungen des Tages anzeigen</font><br>\n    <b><font color="#c8ced6">Doppelklick / Enter</font></b>\n    <font color="#aeb6c0"> – neue Buchung für dieses Datum anlegen</font>\n    ':
+        '\n    <b><font color="#d8dee9">Hints</font></b><br>\n    <b><font color="#c8ced6">Number below the day</font></b>\n    <font color="#aeb6c0"> – balance of all bookings of this day</font><br>\n    <b><font color="#c8ced6">Single click</font></b>\n    <font color="#aeb6c0"> – show the day\'s bookings</font><br>\n    <b><font color="#c8ced6">Double click / Enter</font></b>\n    <font color="#aeb6c0"> – create a new booking for this date</font>\n    ',
+})
+
+EN.update({
+    'Zählt als Sparen (keine Ausgabe in Saldo und Auswertungen)': 'Counts as saving (not an expense in balance and statistics)',
+    'Für Kategorien wie „ETF-Sparplan“ oder „Tagesgeld“: Das Geld ist nicht weg, sondern angelegt. Die Buchung senkt den Kontostand, zählt aber nicht als Ausgabe.':
+        'For categories like “ETF plan” or “Savings account”: the money is not gone, it is invested. The booking lowers the account balance but does not count as an expense.',
+    'Sparen': 'Saving',
+})
+
+EN.update({
+    'Abgesichert: {0} – das reicht für {1} Monate Fixkosten (bei deinen durchschnittlichen Gesamtausgaben: {2} Monate).': 'Covered: {0} – that lasts {1} months of fixed costs (at your average total spending: {2} months).',
+    'Abgesichert: {0} – das reicht für {1} Monate Fixkosten.': 'Covered: {0} – that lasts {1} months of fixed costs.',
+    'reicht für {0} Monate Fixkosten': 'lasts {0} months of fixed costs',
+})
+
+EN.update({
+    '✓ erreicht': '✓ reached',
+    '⚠ Zieldatum überschritten – noch {0} offen': '⚠ Target date passed – {0} still open',
+    '✓ im Plan ({0} pro Monat nötig)': '✓ on track ({0} per month needed)',
+    '⚠ {0} pro Monat nötig, bisher Ø {1}': '⚠ {0} per month needed, so far on average {1}',
+    '{0} pro Monat nötig': '{0} per month needed',
+    'bei Ø {0} pro Monat noch ca. {1} Monate': 'at an average of {0} per month about {1} more months',
+    'Planung': 'Plan',
+    'Sparziel bearbeiten': 'Edit savings goal',
+    'Zielbetrag und (optionales) Zieldatum ändern': 'Change the target amount and (optional) target date',
+})
+
+EN.update({
+    'Datum *': 'Date *',
+    'Soll (Ausgang)': 'Debit (outgoing)',
+    'Haben (Eingang)': 'Credit (incoming)',
+    'Verwendungszweck': 'Purpose',
+    'Empfänger / Auftraggeber': 'Payee / payer',
+    '– keine –': '– none –',
+    'Zuordnung für Dateien mit diesen Spalten merken': 'Remember this column mapping for files with these columns',
+    'Bereits vorhandene Buchungen werden nicht doppelt angelegt. Die Kategorie kommt aus deinen Kategorie-Regeln oder einfachen Standard-Stichwörtern; sonst „Sonstige …“.': 'Existing bookings are not created twice. The category comes from your category rules or simple default keywords; otherwise “Other …”.',
+    '{0} Datenzeilen · Trennzeichen „{1}“ · Zeichensatz {2}': '{0} data rows · delimiter “{1}” · encoding {2}',
+    'Gespeicherte Zuordnung für diese Spaltenüberschriften wird verwendet.': 'A saved mapping for these column headings is being used.',
+    ', {0} per Kategorie-Regel zugeordnet': ', {0} assigned by category rule',
+    'Datei enthält keine Kopfzeile.': 'The file has no header row.',
+})

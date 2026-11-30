@@ -22,6 +22,8 @@ import sqlite3
 import json
 import collections
 import csv
+import hashlib
+import io
 import re
 import datetime
 import math
@@ -281,10 +283,11 @@ class FinanceStore:
             cur = self.conn.execute("SELECT * FROM categories ORDER BY kind, name")
         return cur.fetchall()
 
-    def add_category(self, name, kind, icon=None):
+    def add_category(self, name, kind, icon=None, is_savings=False):
         icon = icon or DEFAULT_ICON
         cur = self.conn.execute(
-            "INSERT INTO categories (name, kind, icon) VALUES (?, ?, ?)", (name, kind, icon)
+            "INSERT INTO categories (name, kind, icon, is_savings) VALUES (?, ?, ?, ?)",
+            (name, kind, icon, 1 if is_savings else 0)
         )
         self.conn.commit()
         return cur.lastrowid
@@ -554,6 +557,14 @@ class FinanceStore:
             ORDER BY t.id
         """, (date,))
         return cur.fetchall()
+
+    def day_balances(self, start_date, end_date):
+        """{ISO-Datum: Saldo (Einnahmen − Ausgaben)} aller Tage mit Buchungen
+        zwischen start_date und end_date (beide inklusive, als ISO-Text)."""
+        cur = self.conn.execute(
+            "SELECT date, SUM(amount) AS saldo FROM transactions "
+            "WHERE date >= ? AND date <= ? GROUP BY date", (start_date, end_date))
+        return {row["date"]: round(row["saldo"], 2) for row in cur.fetchall()}
 
     def days_with_transactions(self, year, month):
         pattern = f"{year:04d}-{month:02d}-%"
@@ -942,6 +953,50 @@ class FinanceStore:
             )
         self.conn.commit()
 
+    def update_goal(self, goal_id, target_amount, target_date):
+        """Ändert Zielbetrag und Zieldatum (None = kein Zieldatum) eines Sparziels;
+        der angesparte Betrag bleibt unverändert."""
+        self.conn.execute("UPDATE savings_goals SET target_amount = ?, target_date = ? WHERE id = ?",
+                          (target_amount, target_date or None, goal_id))
+        self.conn.commit()
+
+    def goal_plan(self, goal, today=None):
+        """Auswertung eines Sparziels. Mit Zieldatum: wie viel pro Monat nötig ist und ob
+        das bisherige Spartempo (Ø der Einzahlungen in den letzten 90 Tagen, mindestens
+        auf einen Monat bezogen) dafür reicht. Ohne Zieldatum: voraussichtliche
+        Dauer bei diesem Tempo. status: done | overdue | on_track | behind | needed | None."""
+        today = today or datetime.date.today()
+        target, current = float(goal["target_amount"]), float(goal["current_amount"])
+        remaining = max(0.0, target - current)
+        start = today - datetime.timedelta(days=89)
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total, MIN(date) AS first FROM savings_contributions "
+            "WHERE goal_id = ? AND date >= ? AND date <= ?",
+            (goal["id"], start.isoformat(), today.isoformat())).fetchone()
+        pace = None
+        if row["first"] and row["total"] > 0:
+            first = max(start, datetime.date.fromisoformat(row["first"]))
+            months = max(1.0, ((today - first).days + 1) / 30.44)
+            pace = round(row["total"] / months, 2)
+        plan = {"remaining": round(remaining, 2), "pace": pace, "needed": None,
+                "months_left": None, "status": None, "eta_months": None}
+        if remaining <= 0:
+            plan["status"] = "done"
+            return plan
+        if goal["target_date"]:
+            due = datetime.date.fromisoformat(goal["target_date"])
+            if due <= today:
+                plan["status"] = "overdue"
+            else:
+                months_left = (due - today).days / 30.44
+                plan["months_left"] = round(months_left, 1)
+                plan["needed"] = round(remaining / max(1.0, months_left), 2)
+                plan["status"] = "on_track" if pace and pace >= plan["needed"] * 0.95 else (
+                    "behind" if pace else "needed")
+        if pace:
+            plan["eta_months"] = math.ceil(remaining / pace)
+        return plan
+
     def estimate_monthly_fixed_costs(self):
         """Schätzt die monatlichen Fixkosten aus allen aktuell laufenden
         wiederkehrenden Ausgaben-Vorlagen (wöchentliche/jährliche Beträge
@@ -953,7 +1008,8 @@ class FinanceStore:
         cur = self.conn.execute("""
             SELECT r.amount, r.frequency FROM recurring_templates r
             JOIN categories c ON r.category_id = c.id
-            WHERE c.kind = 'ausgabe' AND (r.end_date IS NULL OR r.end_date >= ?)
+            WHERE c.kind = 'ausgabe' AND c.is_savings = 0
+              AND (r.end_date IS NULL OR r.end_date >= ?)
         """, (today,))
         total = 0.0
         for row in cur.fetchall():
@@ -1745,6 +1801,37 @@ class FinanceStore:
 
     # -- Notgroschen als Unterkonto -------------------------------------------
 
+    def emergency_coverage(self, today=None):
+        """Wie lange trägt der Notgroschen? Betrag = Unterkonto (falls aktiv),
+        sonst der angesparte Betrag des Sparziels „Notgroschen“. Gibt die Reichweite
+        in Monaten bezogen auf die Fixkosten und – ab 14 Tagen Historie – auf die
+        durchschnittlichen Gesamtausgaben (ohne Sparbeiträge) zurück; None ohne Notgroschen."""
+        today = today or datetime.date.today()
+        goal = self.get_goal_by_name("Notgroschen")
+        if goal is None:
+            return None
+        amount = float(goal["current_amount"])
+        fixed = self.estimate_monthly_fixed_costs()
+        first = self.conn.execute("SELECT MIN(date) FROM transactions").fetchone()[0]
+        start = today - datetime.timedelta(days=89)
+        if first:
+            start = max(start, datetime.date.fromisoformat(first))
+        days = (today - start).days + 1
+        avg_total = None
+        if days >= 14:
+            spent = float(self.conn.execute(
+                "SELECT COALESCE(SUM(-amount), 0) FROM transactions WHERE amount < 0 "
+                "AND date >= ? AND date <= ? AND category_id NOT IN "
+                "(SELECT id FROM categories WHERE is_savings = 1)",
+                (start.isoformat(), today.isoformat())).fetchone()[0])
+            avg_total = spent / days * 30.44
+        return {
+            "amount": round(amount, 2), "fixed": fixed,
+            "fixed_months": round(amount / fixed, 1) if fixed > 0 else None,
+            "avg_total": round(avg_total, 2) if avg_total else None,
+            "total_months": round(amount / avg_total, 1) if avg_total else None,
+        }
+
     def notgroschen_pocket_enabled(self):
         return self.get_setting("notgroschen_pocket", "0") == "1"
 
@@ -2110,6 +2197,9 @@ class FinanceStore:
         "description": {"beschreibung", "description", "verwendungszweck", "notiz",
                          "note", "buchungstext", "text"},
         "tags": {"tags", "tag", "schlagwörter", "schlagworte", "labels"},
+        "debit": {"soll", "belastung", "ausgang", "ausgaben", "debit"},
+        "credit": {"haben", "gutschrift", "eingang", "einnahmen", "credit"},
+        "sign": {"soll/haben", "s/h", "soll haben"},
         "payee": {"empfänger", "zahlungsempfänger", "beguenstigter/zahlungspflichtiger",
                    "begünstigter/zahlungspflichtiger", "auftraggeber", "payee", "name"},
     }
@@ -2148,8 +2238,13 @@ class FinanceStore:
         (case-insensitive, tolerant gegenüber Leerzeichen)."""
         normalized = {(fn or "").strip().lower(): fn for fn in fieldnames}
         mapping = {}
+        # Feste Reihenfolge (Mengen sind unsortiert): bevorzugte Überschriften zuerst
+        preferred = ("datum", "buchungstag", "buchungsdatum", "date", "betrag", "amount",
+                     "verwendungszweck", "beschreibung", "description",
+                     "beguenstigter/zahlungspflichtiger", "begünstigter/zahlungspflichtiger")
         for field, aliases in FinanceStore._CSV_COLUMN_ALIASES.items():
-            for alias in aliases:
+            ordered = sorted(aliases, key=lambda a: (preferred.index(a) if a in preferred else 99, a))
+            for alias in ordered:
                 if alias in normalized:
                     mapping[field] = normalized[alias]
                     break
@@ -2157,8 +2252,8 @@ class FinanceStore:
 
     @staticmethod
     def _parse_csv_date(text):
-        text = (text or "").strip()
-        for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%m/%d/%Y"):
+        text = (text or "").strip().split(" ")[0].split("T")[0]   # Uhrzeit abschneiden
+        for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d.%m.%y", "%Y/%m/%d", "%d/%m/%Y", "%m/%d/%Y"):
             try:
                 return datetime.datetime.strptime(text, fmt).date()
             except ValueError:
@@ -2191,90 +2286,218 @@ class FinanceStore:
             return None
         return -value if negative else value
 
-    def import_transactions_csv(self, path):
-        """Importiert Buchungen aus einer CSV-Datei. Erkennt automatisch das
-        Trennzeichen (';' oder ',') sowie deutsche/englische Zahlen- und
-        Datumsformate. Unbekannte Kategorien werden automatisch angelegt
-        (Art wird aus der Art-Spalte übernommen, falls vorhanden, sonst aus
-        dem Vorzeichen des Betrags abgeleitet).
+    # -- CSV-Import mit Spaltenzuordnung und Profilen -----------------------------------
 
-        Zeilen ohne Kategorie werden per Stichwortregeln (z. B. "REWE" ->
-        Lebensmittel) einer Standardkategorie zugeordnet. Bereits vorhandene
-        Buchungen (gleiches Datum, gleicher Betrag, gleiche Beschreibung)
-        werden nicht doppelt angelegt, sodass derselbe Kontoauszug gefahrlos
-        mehrfach importiert werden kann.
+    CSV_FIELDS = ("date", "amount", "debit", "credit", "sign", "description", "payee",
+                  "category", "kind", "tags")
 
-        Rückgabe: dict mit imported (Anzahl), skipped (Anzahl nicht lesbarer
-        Zeilen), duplicates (Anzahl erkannter Duplikate) und errors (Liste von
-        Fehlertexten mit Zeilennummer)."""
-        with open(path, "r", newline="", encoding="utf-8-sig") as f:
-            sample = f.read(4096)
-            f.seek(0)
+    @staticmethod
+    def _csv_decode(path):
+        raw = Path(path).read_bytes()
+        for enc in ("utf-8-sig", "cp1252"):  # Bank-Exporte sind oft Windows-Latin
             try:
-                dialect = csv.Sniffer().sniff(sample, delimiters=";,\t")
-            except csv.Error:
-                dialect = csv.excel
-                dialect.delimiter = ";" if sample.count(";") >= sample.count(",") else ","
+                return raw.decode(enc), enc
+            except UnicodeDecodeError:
+                continue
+        return raw.decode("latin-1"), "latin-1"
 
-            reader = csv.DictReader(f, dialect=dialect)
-            if not reader.fieldnames:
-                return {"imported": 0, "skipped": 0, "errors": ["Datei enthält keine Kopfzeile."]}
+    @staticmethod
+    def _csv_delimiter(text):
+        lines = [ln for ln in text.splitlines() if ln.strip()][:60]
+        best, best_key = ";", (0, 0)
+        for delim in (";", "\t", ","):
+            counts = collections.Counter(ln.count(delim) for ln in lines)
+            counts.pop(0, None)
+            if counts:
+                per_line, freq = max(counts.items(), key=lambda kv: (kv[1], kv[0]))
+                if (freq, per_line) > best_key:
+                    best, best_key = delim, (freq, per_line)
+        return best
 
-            columns = self._match_columns(reader.fieldnames)
-            if "date" not in columns or "amount" not in columns:
-                return {"imported": 0, "skipped": 0,
-                        "errors": ["Konnte Datums- oder Betrags-Spalte nicht erkennen. "
-                                   "Erwartet werden Spalten wie 'Datum' und 'Betrag'."]}
+    def csv_read(self, path):
+        """Liest eine CSV-Datei (Zeichensatz, Trennzeichen und Kopfzeile werden erkannt;
+        Vorspann-Zeilen mancher Banken werden übersprungen).
+        -> {"headers", "rows": [(Zeilennummer, {Spalte: Wert})], "encoding", "delimiter"}"""
+        text, encoding = self._csv_decode(path)
+        delimiter = self._csv_delimiter(text)
+        table = list(csv.reader(io.StringIO(text), delimiter=delimiter))
+        header_idx = None
+        for idx, cells in enumerate(table[:40]):
+            if len([c for c in cells if c.strip()]) < 2:
+                continue
+            found = self._match_columns([c.strip() for c in cells])
+            if "date" in found and ("amount" in found or "debit" in found or "credit" in found):
+                header_idx = idx
+                break
+        if header_idx is None:
+            header_idx = next((i for i, cells in enumerate(table)
+                               if len([c for c in cells if c.strip()]) >= 2), None)
+        if header_idx is None:
+            return {"headers": [], "rows": [], "encoding": encoding, "delimiter": delimiter}
+        headers = []
+        for i, cell in enumerate(table[header_idx]):
+            name = cell.strip() or f"Spalte {i + 1}"
+            while name in headers:
+                name += "_"
+            headers.append(name)
+        rows = []
+        for offset, cells in enumerate(table[header_idx + 1:]):
+            if any(c.strip() for c in cells):
+                rows.append((header_idx + 2 + offset, dict(zip(headers, cells))))
+        return {"headers": headers, "rows": rows, "encoding": encoding, "delimiter": delimiter}
 
-            imported = 0
-            skipped = 0
-            duplicates = 0
-            errors = []
+    @staticmethod
+    def _csv_signature(headers):
+        joined = "|".join((h or "").strip().lower() for h in headers)
+        return hashlib.sha1(joined.encode("utf-8")).hexdigest()[:16]
 
-            # Vorhandene Buchungen vor dem Import zählen. Pro Treffer wird ein
-            # Eintrag "verbraucht"; so bleiben zwei echte gleiche Zeilen in
-            # einer Datei (zwei Kaffee am selben Tag) erhalten, ein zweiter
-            # Import derselben Datei legt aber nichts doppelt an.
-            existing = collections.Counter(
-                (r["date"], round(r["amount"], 2), r["description"] or "")
-                for r in self.conn.execute(
-                    "SELECT date, amount, description FROM transactions"))
+    def save_csv_profile(self, headers, mapping):
+        """Merkt sich die Spaltenzuordnung für Dateien mit genau diesen Spaltenüberschriften."""
+        clean = {k: v for k, v in mapping.items() if k in self.CSV_FIELDS and v}
+        self.set_setting("csv_profile_" + self._csv_signature(headers), json.dumps(clean))
 
-            for line_number, row in enumerate(reader, start=2):
-                date_obj = self._parse_csv_date(row.get(columns["date"], ""))
-                amount = self._parse_csv_amount(row.get(columns["amount"], ""))
-                if date_obj is None or amount is None:
-                    skipped += 1
-                    errors.append(f"Zeile {line_number}: Datum oder Betrag nicht lesbar, übersprungen.")
-                    continue
+    def load_csv_profile(self, headers):
+        raw = self.get_setting("csv_profile_" + self._csv_signature(headers))
+        if not raw:
+            return None
+        try:
+            mapping = json.loads(raw)
+        except ValueError:
+            return None
+        return mapping if all(v in headers for v in mapping.values()) else None
 
-                kind_text = (row.get(columns.get("kind"), "") or "").strip().lower() if "kind" in columns else ""
-                if kind_text in ("einnahme", "income", "credit", "gutschrift"):
-                    kind = "einnahme"
-                elif kind_text in ("ausgabe", "expense", "debit", "lastschrift"):
-                    kind = "ausgabe"
-                else:
-                    kind = "einnahme" if amount >= 0 else "ausgabe"
+    def csv_mapping_for(self, headers, mapping=None):
+        """(Zuordnung, gespeichertes_Profil_benutzt) – explizit übergeben > Profil > Vorschlag."""
+        if mapping:
+            return {k: v for k, v in mapping.items() if v}, False
+        profile = self.load_csv_profile(headers)
+        if profile:
+            return profile, True
+        return self._match_columns(headers), False
 
-                # Vorzeichen passend zur Art vereinheitlichen (Ausgaben negativ).
-                amount = -abs(amount) if kind == "ausgabe" else abs(amount)
+    @staticmethod
+    def _csv_mapping_ok(mapping):
+        return "date" in mapping and ("amount" in mapping or "debit" in mapping or "credit" in mapping)
 
-                description = (row.get(columns.get("description"), "") or "").strip() \
-                    if "description" in columns else ""
-                payee = (row.get(columns.get("payee"), "") or "").strip() \
-                    if "payee" in columns else ""
-                if payee and payee.lower() not in description.lower():
-                    description = f"{payee} – {description}" if description else payee
+    def _csv_row_amount(self, row, mapping):
+        if "amount" in mapping:
+            amount = self._parse_csv_amount(row.get(mapping["amount"], ""))
+        else:
+            debit = self._parse_csv_amount(row.get(mapping.get("debit"), "")) if "debit" in mapping else None
+            credit = self._parse_csv_amount(row.get(mapping.get("credit"), "")) if "credit" in mapping else None
+            if debit is None and credit is None:
+                return None
+            amount = abs(credit or 0.0) - abs(debit or 0.0)
+        if amount is not None and "sign" in mapping:
+            marker = (row.get(mapping["sign"], "") or "").strip().lower()
+            if marker in ("s", "soll", "d", "debit", "-"):
+                amount = -abs(amount)
+            elif marker in ("h", "haben", "c", "credit", "+"):
+                amount = abs(amount)
+        return amount
 
-                key = (date_obj.isoformat(), round(amount, 2), description)
-                if existing[key] > 0:
-                    existing[key] -= 1
-                    duplicates += 1
-                    continue
+    def csv_preview(self, path, mapping=None, limit=8):
+        """Vorschau für den Import-Dialog: erkannte Spalten, Zuordnung und die ersten Zeilen."""
+        data = self.csv_read(path)
+        headers = data["headers"]
+        used, from_profile = self.csv_mapping_for(headers, mapping)
+        preview = []
+        for _line, row in data["rows"][:limit]:
+            date_obj = self._parse_csv_date(row.get(used.get("date"), "")) if "date" in used else None
+            amount = self._csv_row_amount(row, used)
+            description = (row.get(used.get("description"), "") or "").strip() if "description" in used else ""
+            payee = (row.get(used.get("payee"), "") or "").strip() if "payee" in used else ""
+            if payee and payee.lower() not in description.lower():
+                description = f"{payee} – {description}" if description else payee
+            preview.append({"date": date_obj.isoformat() if date_obj else None,
+                            "amount": amount, "description": description})
+        return {"headers": headers, "mapping": used, "profile_used": from_profile,
+                "encoding": data["encoding"], "delimiter": data["delimiter"],
+                "total_rows": len(data["rows"]), "rows": preview,
+                "ok": self._csv_mapping_ok(used)}
 
-                category_name = (row.get(columns.get("category"), "") or "").strip() \
-                    if "category" in columns else ""
-                icon = DEFAULT_ICON
+    def import_transactions_csv(self, path, mapping=None, remember=False):
+        """Importiert Buchungen aus einer CSV-Datei (z. B. Bank-Export).
+
+        Erkannt werden automatisch Zeichensatz (UTF-8/Windows), Trennzeichen,
+        Kopfzeile (Vorspann wird übersprungen) sowie deutsche/englische Zahlen- und
+        Datumsformate. Der Betrag darf in einer Spalte stehen oder auf „Soll“/„Haben“
+        verteilt sein. `mapping` ({Feld: Spaltenname}) überschreibt die Erkennung;
+        mit `remember=True` wird sie für Dateien mit denselben Spaltenüberschriften
+        gespeichert und später automatisch benutzt.
+
+        Zeilen ohne Kategorie ordnen zuerst deine Kategorie-Regeln zu, danach einfache
+        Standard-Stichwörter („REWE“ → Lebensmittel); sonst „Sonstige …“. Bereits vorhandene
+        Buchungen (gleiches Datum, gleicher Betrag, gleiche Beschreibung) werden nicht
+        doppelt angelegt, derselbe Kontoauszug lässt sich also gefahrlos mehrfach
+        importieren.
+
+        Rückgabe: dict mit imported, skipped (nicht lesbare Zeilen), duplicates,
+        by_rule (per Regel kategorisiert) und errors (Texte mit Zeilennummer)."""
+        data = self.csv_read(path)
+        if not data["headers"]:
+            return {"imported": 0, "skipped": 0, "errors": ["Datei enthält keine Kopfzeile."]}
+        columns, _from_profile = self.csv_mapping_for(data["headers"], mapping)
+        if not self._csv_mapping_ok(columns):
+            return {"imported": 0, "skipped": 0,
+                    "errors": ["Konnte Datums- oder Betrags-Spalte nicht erkennen. "
+                               "Erwartet werden Spalten wie 'Datum' und 'Betrag'."]}
+        if remember:
+            self.save_csv_profile(data["headers"], columns)
+
+        imported = skipped = duplicates = by_rule = 0
+        errors = []
+
+        # Vorhandene Buchungen vor dem Import zählen. Pro Treffer wird ein Eintrag
+        # "verbraucht"; so bleiben zwei echte gleiche Zeilen in einer Datei (zwei Kaffee
+        # am selben Tag) erhalten, ein zweiter Import derselben Datei legt aber nichts
+        # doppelt an.
+        existing = collections.Counter(
+            (r["date"], round(r["amount"], 2), r["description"] or "")
+            for r in self.conn.execute("SELECT date, amount, description FROM transactions"))
+
+        for line_number, row in data["rows"]:
+            date_obj = self._parse_csv_date(row.get(columns.get("date"), ""))
+            amount = self._csv_row_amount(row, columns)
+            if date_obj is None or amount is None:
+                skipped += 1
+                errors.append(f"Zeile {line_number}: Datum oder Betrag nicht lesbar, übersprungen.")
+                continue
+
+            kind_text = (row.get(columns.get("kind"), "") or "").strip().lower() if "kind" in columns else ""
+            if kind_text in ("einnahme", "income", "credit", "gutschrift"):
+                kind = "einnahme"
+            elif kind_text in ("ausgabe", "expense", "debit", "lastschrift"):
+                kind = "ausgabe"
+            else:
+                kind = "einnahme" if amount >= 0 else "ausgabe"
+
+            # Vorzeichen passend zur Art vereinheitlichen (Ausgaben negativ).
+            amount = -abs(amount) if kind == "ausgabe" else abs(amount)
+
+            description = (row.get(columns.get("description"), "") or "").strip() \
+                if "description" in columns else ""
+            payee = (row.get(columns.get("payee"), "") or "").strip() \
+                if "payee" in columns else ""
+            if payee and payee.lower() not in description.lower():
+                description = f"{payee} – {description}" if description else payee
+
+            key = (date_obj.isoformat(), round(amount, 2), description)
+            if existing[key] > 0:
+                existing[key] -= 1
+                duplicates += 1
+                continue
+
+            category_name = (row.get(columns.get("category"), "") or "").strip() \
+                if "category" in columns else ""
+            category = None
+            if not category_name:
+                rule_cat = self.suggest_category(description)
+                if rule_cat is not None and rule_cat["kind"] == kind:
+                    category = rule_cat
+                    by_rule += 1
+            icon = DEFAULT_ICON
+            if category is None:
                 if not category_name:
                     guess = self._guess_category(description, kind)
                     if guess:
@@ -2284,13 +2507,13 @@ class FinanceStore:
                                          else "Sonstige Ausgaben")
                 category = self.get_or_create_category(category_name, kind, icon)
 
-                tags = (row.get(columns.get("tags"), "") or "") if "tags" in columns else ""
-                self.add_transaction(date_obj.isoformat(), amount, category["id"], description,
-                                     tags=tags)
-                imported += 1
+            tags = (row.get(columns.get("tags"), "") or "") if "tags" in columns else ""
+            self.add_transaction(date_obj.isoformat(), amount, category["id"], description,
+                                 tags=tags)
+            imported += 1
 
-            return {"imported": imported, "skipped": skipped,
-                    "duplicates": duplicates, "errors": errors}
+        return {"imported": imported, "skipped": skipped, "duplicates": duplicates,
+                "by_rule": by_rule, "errors": errors}
 
     # -- Kategorie-Regeln -------------------------------------------------------
     #

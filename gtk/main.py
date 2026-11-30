@@ -106,6 +106,35 @@ def month_label(date_obj):
     return f"{months()[date_obj.month - 1]} {date_obj.year}"
 
 
+
+def goal_plan_text(plan, has_date):
+    """Kurztext zur Sparziel-Planung für die Tabelle."""
+    status = plan["status"]
+    if status == "done":
+        return tr('✓ erreicht')
+    if status == "overdue":
+        return tr('⚠ Zieldatum überschritten – noch {0} offen').format(fmt_amount(plan["remaining"]))
+    if status == "on_track":
+        return tr('✓ im Plan ({0} pro Monat nötig)').format(fmt_amount(plan["needed"]))
+    if status == "behind":
+        return tr('⚠ {0} pro Monat nötig, bisher Ø {1}').format(
+            fmt_amount(plan["needed"]), fmt_amount(plan["pace"]))
+    if status == "needed":
+        return tr('{0} pro Monat nötig').format(fmt_amount(plan["needed"]))
+    if plan["eta_months"]:
+        return tr('bei Ø {0} pro Monat noch ca. {1} Monate').format(fmt_amount(plan["pace"]), plan["eta_months"])
+    return "–"
+
+
+def goal_date_text(iso):
+    if not iso:
+        return "–"
+    try:
+        return datetime.date.fromisoformat(iso).strftime("%d.%m.%Y")
+    except ValueError:
+        return iso
+
+
 def period_text(store, key):
     """Bezeichnung eines Auswertungszeitraums (Schlüssel YYYY-MM): Monatsname
     oder – im Zahltag-Zyklus – der Datumsbereich."""
@@ -884,9 +913,11 @@ class MainWindow(Gtk.Window):
         emergency = next((g for g in d["goals"] if g["name"] == "Notgroschen"), None)
         if emergency and emergency["target"] > 0:
             pct = emergency["current"] / emergency["target"] * 100
-            card3, inner3 = self._kpi_card(
-                tr('Notgroschen'), fmt_amount(emergency["current"]),
-                tr('von {0} · {1} %').format(fmt_amount(emergency["target"]), f"{pct:.0f}"))
+            sub3 = tr('von {0} · {1} %').format(fmt_amount(emergency["target"]), f"{pct:.0f}")
+            cov = self.store.emergency_coverage()
+            if cov and cov["fixed_months"] and cov["amount"] > 0:
+                sub3 += "\n" + tr('reicht für {0} Monate Fixkosten').format(f"{cov['fixed_months']:.1f}")
+            card3, inner3 = self._kpi_card(tr('Notgroschen'), fmt_amount(emergency["current"]), sub3)
             inner3.pack_start(ProgressRow("", "", emergency["current"] / emergency["target"],
                                           t["accent"]), False, False, 0)
         else:
@@ -3533,7 +3564,7 @@ class MainWindow(Gtk.Window):
         box.pack_start(scroller, True, True, 0)
 
         # id, name, zielbetrag, angespart, zieldatum, fortschritt(0-100)
-        self.goal_store = Gtk.ListStore(int, str, str, str, str, int)
+        self.goal_store = Gtk.ListStore(int, str, str, str, str, int, str)
         self.goal_view = Gtk.TreeView(model=self.goal_store)
         scroller.add(self.goal_view)
 
@@ -3548,6 +3579,9 @@ class MainWindow(Gtk.Window):
         progress_col.set_expand(True)
         self.goal_view.append_column(progress_col)
 
+        plan_col = Gtk.TreeViewColumn(tr('Planung'), Gtk.CellRendererText(), text=6)
+        self.goal_view.append_column(plan_col)
+
         btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         box.pack_start(btn_box, False, False, 0)
 
@@ -3558,6 +3592,11 @@ class MainWindow(Gtk.Window):
         contrib_btn = Gtk.Button(label=tr('Einzahlen'))
         contrib_btn.connect("clicked", self._on_add_contribution)
         btn_box.pack_start(contrib_btn, False, False, 0)
+
+        edit_goal_btn = Gtk.Button(label=tr('Bearbeiten'))
+        edit_goal_btn.set_tooltip_text(tr('Zielbetrag und (optionales) Zieldatum ändern'))
+        edit_goal_btn.connect("clicked", self._on_edit_goal)
+        btn_box.pack_start(edit_goal_btn, False, False, 0)
 
         del_btn = Gtk.Button(label=tr('Ziel löschen'))
         del_btn.connect("clicked", self._on_delete_goal)
@@ -3581,7 +3620,8 @@ class MainWindow(Gtk.Window):
                 if g["target_amount"] else 0
             self.goal_store.append([
                 g["id"], f"{i}. {g['name']}", fmt_amount(g["target_amount"]),
-                fmt_amount(g["current_amount"]), g["target_date"] or "–", fraction,
+                fmt_amount(g["current_amount"]), goal_date_text(g["target_date"]), fraction,
+                goal_plan_text(self.store.goal_plan(g), bool(g["target_date"])),
             ])
 
     def _on_move_goal_priority(self, widget, direction):
@@ -3599,6 +3639,24 @@ class MainWindow(Gtk.Window):
                 if row[0] == goal_id:
                     self.goal_view.get_selection().select_iter(row.iter)
                     break
+
+    def _on_edit_goal(self, widget):
+        selection = self.goal_view.get_selection()
+        model, tree_iter = selection.get_selected()
+        if tree_iter is None:
+            return
+        goal_id = model.get_value(tree_iter, 0)
+        goal = next((g for g in self.store.list_goals() if g["id"] == goal_id), None)
+        if goal is None:
+            return
+        dialog = GoalDialog(self, goal=goal)
+        if dialog.run() == Gtk.ResponseType.OK:
+            data = dialog.get_data()
+            if data:
+                self.store.update_goal(goal_id, data["target_amount"], data["target_date"])
+        dialog.destroy()
+        self._refresh_goals_tab()
+        self._refresh_dashboard()
 
     def _on_add_goal(self, widget):
         dialog = GoalDialog(self)
@@ -4077,9 +4135,16 @@ class MainWindow(Gtk.Window):
             status = (tr('Bestehendes Sparziel „Notgroschen“: {0} von aktuell {1} angespart.').format(fmt_amount(current), fmt_amount(existing['target_amount'])))
         else:
             status = tr('Noch kein Sparziel „Notgroschen“ angelegt.')
-        self.notgroschen_preview_label.set_markup(
-            tr('Zielbetrag bei {0} Monaten Fixkosten: <b>{1}</b>\n{2}').format(months, fmt_amount(target), status)
-        )
+        text = tr('Zielbetrag bei {0} Monaten Fixkosten: <b>{1}</b>\n{2}').format(months, fmt_amount(target), status)
+        cov = self.store.emergency_coverage()
+        if cov and cov["fixed_months"] and cov["amount"] > 0:
+            if cov["total_months"]:
+                text += "\n" + GLib.markup_escape_text(tr('Abgesichert: {0} – das reicht für {1} Monate Fixkosten (bei deinen durchschnittlichen Gesamtausgaben: {2} Monate).').format(
+                    fmt_amount(cov["amount"]), f"{cov['fixed_months']:.1f}", f"{cov['total_months']:.1f}"))
+            else:
+                text += "\n" + GLib.markup_escape_text(tr('Abgesichert: {0} – das reicht für {1} Monate Fixkosten.').format(
+                    fmt_amount(cov["amount"]), f"{cov['fixed_months']:.1f}"))
+        self.notgroschen_preview_label.set_markup(text)
 
     def _on_create_or_update_notgroschen(self, widget):
         fixed = self.planning_fixed_costs_spin.get_value()
@@ -6534,7 +6599,16 @@ class MainWindow(Gtk.Window):
         dialog.destroy()
 
         try:
-            result = self.store.import_transactions_csv(path)
+            csv_dialog = CsvImportDialog(self, self.store, path)
+            if len(csv_dialog._pre["headers"]) == 0:
+                csv_dialog.destroy()
+                raise ValueError(tr('Datei enthält keine Kopfzeile.'))
+            response = csv_dialog.run()
+            mapping, remember = csv_dialog.get_mapping(), csv_dialog.remember()
+            csv_dialog.destroy()
+            if response != Gtk.ResponseType.OK:
+                return
+            result = self.store.import_transactions_csv(path, mapping=mapping, remember=remember)
         except Exception as exc:
             _run_message_dialog(self, Gtk.MessageType.ERROR, Gtk.ButtonsType.OK,
                                  tr('CSV konnte nicht gelesen werden:\n{0}').format(exc))
@@ -6545,6 +6619,8 @@ class MainWindow(Gtk.Window):
             summary += tr(', {0} bereits vorhanden (nicht doppelt angelegt)').format(result['duplicates'])
         if result["skipped"]:
             summary += tr(', {0} übersprungen').format(result['skipped'])
+        if result.get("by_rule"):
+            summary += tr(', {0} per Kategorie-Regel zugeordnet').format(result['by_rule'])
         self.export_status_label.set_text(tr('CSV importiert von: {0} – {1}.').format(path, summary))
 
         message_type = Gtk.MessageType.INFO if not result["errors"] else Gtk.MessageType.WARNING
@@ -7176,8 +7252,8 @@ class BudgetDialog(FormDialog):
 
 
 class GoalDialog(FormDialog):
-    def __init__(self, parent):
-        super().__init__(parent, tr('Sparziel hinzufügen'))
+    def __init__(self, parent, goal=None):
+        super().__init__(parent, tr('Sparziel bearbeiten') if goal else tr('Sparziel hinzufügen'))
         grid = self.grid
 
         grid.attach(Gtk.Label(label=tr('Name:'), xalign=0), 0, 0, 1, 1)
@@ -7197,6 +7273,14 @@ class GoalDialog(FormDialog):
         self.date_entry.set_placeholder_text(tr('z. B. 31.12.2027'))
         grid.attach(self.date_entry, 1, 2, 1, 1)
 
+        if goal is not None:  # Bearbeiten: Name bleibt (z. B. „Notgroschen“ wird per Name gefunden)
+            self.name_entry.set_text(goal["name"])
+            self.name_entry.set_sensitive(False)
+            self.amount_spin.set_value(goal["target_amount"])
+            if goal["target_date"]:
+                self.date_entry.set_text(
+                    datetime.date.fromisoformat(goal["target_date"]).strftime("%d.%m.%Y"))
+
         self.show_all()
 
     def get_data(self):
@@ -7212,6 +7296,84 @@ class GoalDialog(FormDialog):
             except ValueError:
                 target_date = None
         return {"name": name, "target_amount": target_amount, "target_date": target_date}
+
+
+class CsvImportDialog(FormDialog):
+    """Vorschau und Spaltenzuordnung für den CSV-Import (z. B. Bank-Export)."""
+
+    FIELDS = (
+        ("date", 'Datum *'), ("amount", 'Betrag'), ("debit", 'Soll (Ausgang)'),
+        ("credit", 'Haben (Eingang)'), ("description", 'Verwendungszweck'),
+        ("payee", 'Empfänger / Auftraggeber'), ("category", 'Kategorie'),
+    )
+
+    def __init__(self, parent, store, path):
+        super().__init__(parent, tr('CSV-Import'))
+        self.store = store
+        self.path = path
+        self.set_default_size(760, 560)
+        grid = self.grid
+        pre = store.csv_preview(path)
+        self._pre = pre
+        self.info_label = Gtk.Label(xalign=0)
+        self.info_label.set_line_wrap(True)
+        grid.attach(self.info_label, 0, 0, 4, 1)
+
+        self.combos = {}
+        for row, (field, label) in enumerate(self.FIELDS):
+            grid.attach(Gtk.Label(label=tr(label), xalign=0), (row % 2) * 2, 1 + row // 2, 1, 1)
+            combo = Gtk.ComboBoxText()
+            combo.append("", tr('– keine –'))
+            for header in pre["headers"]:
+                combo.append(header, header)
+            combo.set_active_id(pre["mapping"].get(field, "") or "")
+            combo.connect("changed", lambda *_: self._update_preview())
+            grid.attach(combo, (row % 2) * 2 + 1, 1 + row // 2, 1, 1)
+            self.combos[field] = combo
+
+        self.preview_store = Gtk.ListStore(str, str, str)
+        view = Gtk.TreeView(model=self.preview_store)
+        for i, title in enumerate((tr('Datum'), tr('Betrag'), tr('Beschreibung'))):
+            column = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=i)
+            column.set_expand(i == 2)
+            view.append_column(column)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_min_content_height(200)
+        scroller.set_hexpand(True)
+        scroller.set_vexpand(True)
+        scroller.add(view)
+        grid.attach(scroller, 0, 6, 4, 1)
+
+        self.remember_check = Gtk.CheckButton(label=tr('Zuordnung für Dateien mit diesen Spalten merken'))
+        self.remember_check.set_active(True)
+        grid.attach(self.remember_check, 0, 7, 4, 1)
+
+        note = Gtk.Label(xalign=0, label=tr('Bereits vorhandene Buchungen werden nicht doppelt angelegt. Die Kategorie kommt aus deinen Kategorie-Regeln oder einfachen Standard-Stichwörtern; sonst „Sonstige …“.'))
+        note.set_line_wrap(True)
+        grid.attach(note, 0, 8, 4, 1)
+        self.show_all()
+        self._update_preview()
+
+    def get_mapping(self):
+        return {field: combo.get_active_id() for field, combo in self.combos.items()
+                if combo.get_active_id()}
+
+    def remember(self):
+        return self.remember_check.get_active()
+
+    def _update_preview(self):
+        pre = self.store.csv_preview(self.path, mapping=self.get_mapping())
+        note = tr('{0} Datenzeilen · Trennzeichen „{1}“ · Zeichensatz {2}').format(
+            pre["total_rows"], "TAB" if pre["delimiter"] == "\t" else pre["delimiter"], pre["encoding"])
+        if self._pre["profile_used"]:
+            note += "\n" + tr('Gespeicherte Zuordnung für diese Spaltenüberschriften wird verwendet.')
+        self.info_label.set_text(note)
+        self.preview_store.clear()
+        for row in pre["rows"]:
+            date_text = datetime.date.fromisoformat(row["date"]).strftime("%d.%m.%Y") if row["date"] else "?"
+            amount_text = fmt_amount(row["amount"]) if row["amount"] is not None else "?"
+            self.preview_store.append([date_text, amount_text, row["description"]])
+        self.set_response_sensitive(Gtk.ResponseType.OK, bool(pre["ok"]))
 
 
 class ContributionDialog(FormDialog):
@@ -7312,17 +7474,18 @@ class CategoryManagerDialog(Gtk.Dialog):
     def _refresh(self):
         self.list_store.clear()
         for c in self.store.list_categories():
-            self.list_store.append([
-                c["id"], c["icon"], c["name"],
-                tr('Einnahme') if c["kind"] == "einnahme" else tr('Ausgabe'),
-            ])
+            kind_text = tr('Einnahme') if c["kind"] == "einnahme" else tr('Ausgabe')
+            if c["is_savings"]:
+                kind_text += " · " + tr('Sparen')
+            self.list_store.append([c["id"], c["icon"], c["name"], kind_text])
 
     def _on_add(self, widget):
         dialog = CategoryEditDialog(self)
         if dialog.run() == Gtk.ResponseType.OK:
             data = dialog.get_data()
             if data:
-                self.store.add_category(data["name"], data["kind"], data["icon"])
+                self.store.add_category(data["name"], data["kind"], data["icon"],
+                                        is_savings=data["is_savings"])
         dialog.destroy()
         self._refresh()
 
@@ -7335,11 +7498,14 @@ class CategoryManagerDialog(Gtk.Dialog):
         current_icon = model.get_value(tree_iter, 1)
         current_name = model.get_value(tree_iter, 2)
 
-        dialog = CategoryEditDialog(self, name=current_name, icon=current_icon, edit_mode=True)
+        current = next((c for c in self.store.list_categories() if c["id"] == category_id), None)
+        dialog = CategoryEditDialog(self, name=current_name, icon=current_icon, edit_mode=True,
+                                    is_savings=bool(current and current["is_savings"]))
         if dialog.run() == Gtk.ResponseType.OK:
             data = dialog.get_data()
             if data:
                 self.store.update_category(category_id, data["name"], data["icon"])
+                self.store.set_category_savings(category_id, data["is_savings"])
         dialog.destroy()
         self._refresh()
 
@@ -7503,7 +7669,7 @@ class CategoryRulesDialog(Gtk.Dialog):
 
 
 class CategoryEditDialog(FormDialog):
-    def __init__(self, parent, name="", icon="", edit_mode=False):
+    def __init__(self, parent, name="", icon="", edit_mode=False, is_savings=False):
         title = tr('Kategorie bearbeiten') if edit_mode else tr('Kategorie hinzufügen')
         super().__init__(parent, title)
         self.set_default_size(380, 420)
@@ -7558,6 +7724,11 @@ class CategoryEditDialog(FormDialog):
         else:
             self.kind_combo = None
 
+        self.savings_check = Gtk.CheckButton(label=tr('Zählt als Sparen (keine Ausgabe in Saldo und Auswertungen)'))
+        self.savings_check.set_tooltip_text(tr('Für Kategorien wie „ETF-Sparplan“ oder „Tagesgeld“: Das Geld ist nicht weg, sondern angelegt. Die Buchung senkt den Kontostand, zählt aber nicht als Ausgabe.'))
+        self.savings_check.set_active(bool(is_savings))
+        grid.attach(self.savings_check, 0, 6, 2, 1)
+
         self.show_all()
 
     def _on_icon_picked(self, button, emoji):
@@ -7568,7 +7739,7 @@ class CategoryEditDialog(FormDialog):
         icon = self.icon_entry.get_text().strip() or "💶"
         if not name:
             return None
-        data = {"name": name, "icon": icon}
+        data = {"name": name, "icon": icon, "is_savings": self.savings_check.get_active()}
         if self.kind_combo is not None:
             data["kind"] = self.kind_combo.get_active_id()
         return data

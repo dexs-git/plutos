@@ -30,6 +30,7 @@ from pathlib import Path
 import re
 
 from PySide6.QtWidgets import (
+    QDialog,
     QProgressDialog,
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QTabWidget, QLabel, QPushButton, QComboBox, QDoubleSpinBox, QSpinBox,
@@ -41,7 +42,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QDate, QSize, QLocale, QTimer, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtCore import QUrl
-from PySide6.QtGui import QIcon, QColor, QTextCharFormat, QPalette, QShortcut, QKeySequence, QFontMetrics
+from PySide6.QtGui import QPainter, QFont, QIcon, QColor, QTextCharFormat, QPalette, QShortcut, QKeySequence, QFontMetrics
 
 from db import FinanceStore, add_months, DATA_DIR, year_summary_lines
 import sync_tools
@@ -62,7 +63,7 @@ from charts import (
 from dialogs import (
     TransactionDialog, RecurringTemplatesDialog, BudgetDialog, GoalDialog,
     ContributionDialog, CategoryManagerDialog, QuickTemplatesDialog, make_help_button,
-    ReminderSettingsDialog, AccountsDialog, ImportReviewDialog,
+    ReminderSettingsDialog, AccountsDialog, ImportReviewDialog, CsvImportDialog,
 )
 
 
@@ -124,6 +125,100 @@ class PageTabs(QTabWidget):
         super().__init__()
         self.setObjectName("pages")
         self.tabBar().hide()
+
+
+
+
+def goal_plan_text(plan, has_date):
+    """Kurztext zur Sparziel-Planung für die Tabelle."""
+    status = plan["status"]
+    if status == "done":
+        return tr('✓ erreicht')
+    if status == "overdue":
+        return tr('⚠ Zieldatum überschritten – noch {0} offen').format(fmt_amount(plan["remaining"]))
+    if status == "on_track":
+        return tr('✓ im Plan ({0} pro Monat nötig)').format(fmt_amount(plan["needed"]))
+    if status == "behind":
+        return tr('⚠ {0} pro Monat nötig, bisher Ø {1}').format(
+            fmt_amount(plan["needed"]), fmt_amount(plan["pace"]))
+    if status == "needed":
+        return tr('{0} pro Monat nötig').format(fmt_amount(plan["needed"]))
+    if plan["eta_months"]:
+        return tr('bei Ø {0} pro Monat noch ca. {1} Monate').format(fmt_amount(plan["pace"]), plan["eta_months"])
+    return "–"
+
+
+def goal_date_text(iso):
+    if not iso:
+        return "–"
+    try:
+        return datetime.date.fromisoformat(iso).strftime("%d.%m.%Y")
+    except ValueError:
+        return iso
+
+
+class SaldoCalendar(QCalendarWidget):
+    """Monatskalender, der unter jedem Tag den Saldo seiner Buchungen zeigt."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._saldos = {}
+
+    def set_saldos(self, saldos):
+        self._saldos = saldos
+        self.updateCells()
+
+    @staticmethod
+    def _short(value):
+        if abs(value) >= 10000:
+            return f"{value / 1000:+.1f}k".replace(".", ",")
+        return f"{value:+,.0f}".replace(",", ".")
+
+    def paintCell(self, painter, rect, date):
+        t = theme.current()
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        cell = rect.adjusted(2, 2, -2, -2)
+        selected = date == self.selectedDate()
+        other = date.month() != self.monthShown() or date.year() != self.yearShown()
+        if selected:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(t["accent"]))
+            painter.drawRoundedRect(cell, 8, 8)
+        elif date == QDate.currentDate():
+            painter.setPen(QColor(t["accent"]))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(cell, 8, 8)
+        if selected:
+            num_color = QColor("#ffffff")
+        elif other or date.dayOfWeek() >= 6:
+            num_color = QColor(t["muted"])
+        else:
+            num_color = QColor(t["text"])
+        font = QFont(self.font())
+        painter.setFont(font)
+        painter.setPen(num_color)
+        painter.drawText(cell.adjusted(0, 4, 0, 0), Qt.AlignHCenter | Qt.AlignTop, str(date.day()))
+        saldo = self._saldos.get(date.toString("yyyy-MM-dd"))
+        if saldo is not None:
+            small = QFont(font)
+            small.setPointSizeF(max(8.0, font.pointSizeF() - 1))
+            small.setBold(True)
+            painter.setFont(small)
+            if selected:
+                color = QColor("#ffffff")
+            elif saldo > 0:
+                color = QColor(t["positive"])
+            elif saldo < 0:
+                color = QColor(t["negative"])
+            else:
+                color = QColor(t["muted"])
+            if other and not selected:
+                color.setAlphaF(0.6)
+            painter.setPen(color)
+            painter.drawText(cell.adjusted(0, 0, 0, -4), Qt.AlignHCenter | Qt.AlignBottom,
+                             self._short(saldo) if saldo else "±0")
+        painter.restore()
 
 
 class MainWindow(QMainWindow):
@@ -760,9 +855,11 @@ class MainWindow(QMainWindow):
         emergency = next((g for g in d["goals"] if g["name"] == "Notgroschen"), None)
         if emergency and emergency["target"] > 0:
             pct = emergency["current"] / emergency["target"] * 100
-            card3, lay3 = self._kpi_card(
-                tr('Notgroschen'), fmt_amount(emergency["current"]),
-                tr('von {0} · {1} %').format(fmt_amount(emergency["target"]), f"{pct:.0f}"))
+            sub3 = tr('von {0} · {1} %').format(fmt_amount(emergency["target"]), f"{pct:.0f}")
+            cov = self.store.emergency_coverage()
+            if cov and cov["fixed_months"] and cov["amount"] > 0:
+                sub3 += "\n" + tr('reicht für {0} Monate Fixkosten').format(f"{cov['fixed_months']:.1f}")
+            card3, lay3 = self._kpi_card(tr('Notgroschen'), fmt_amount(emergency["current"]), sub3)
             bar = ProgressRow("", "", emergency["current"] / emergency["target"], t["accent"])
             lay3.insertWidget(lay3.count() - 1, bar)
         else:
@@ -999,10 +1096,10 @@ class MainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
 
-        self.calendar = QCalendarWidget()
+        self.calendar = SaldoCalendar()
         self.calendar.setLocale(QLocale("en" if get_language() == "en" else "de"))
         self.calendar.setGridVisible(False)
-        self.calendar.setMinimumHeight(300)
+        self.calendar.setMinimumHeight(400)
         self.calendar.setNavigationBarVisible(False)
         self.calendar.setVerticalHeaderFormat(QCalendarWidget.NoVerticalHeader)
         self.calendar.setHorizontalHeaderFormat(QCalendarWidget.ShortDayNames)
@@ -1039,7 +1136,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.month_balance_label)
 
         legend = QLabel(
-    tr('\n    <b><font color="#d8dee9">Hinweise</font></b><br>\n    <b><font color="#c8ced6">Fett</font></b>\n    <font color="#aeb6c0"> – Buchungen an diesem Tag</font><br>\n    <b><font color="#c8ced6">Einfachklick</font></b>\n    <font color="#aeb6c0"> – Buchungen des Tages anzeigen</font><br>\n    <b><font color="#c8ced6">Doppelklick / Enter</font></b>\n    <font color="#aeb6c0"> – neue Buchung für dieses Datum anlegen</font>\n    ')
+    tr('\n    <b><font color="#d8dee9">Hinweise</font></b><br>\n    <b><font color="#c8ced6">Zahl unter dem Tag</font></b>\n    <font color="#aeb6c0"> – Saldo aller Buchungen dieses Tages</font><br>\n    <b><font color="#c8ced6">Einfachklick</font></b>\n    <font color="#aeb6c0"> – Buchungen des Tages anzeigen</font><br>\n    <b><font color="#c8ced6">Doppelklick / Enter</font></b>\n    <font color="#aeb6c0"> – neue Buchung für dieses Datum anlegen</font>\n    ')
 )
 
         legend.setWordWrap(True)
@@ -1180,17 +1277,10 @@ class MainWindow(QMainWindow):
         year = self.calendar.yearShown()
         month = self.calendar.monthShown()
         days_in_month = QDate(year, month, 1).daysInMonth()
-        marked_days = self.store.days_with_transactions(year, month)
-
-        bold_format = QTextCharFormat()
-        font = bold_format.font()
-        font.setBold(True)
-        bold_format.setFont(font)
-        empty_format = QTextCharFormat()
-
-        for day in range(1, days_in_month + 1):
-            qd = QDate(year, month, day)
-            self.calendar.setDateTextFormat(qd, bold_format if day in marked_days else empty_format)
+        first = datetime.date(year, month, 1)
+        start = first - datetime.timedelta(days=7)
+        end = first + datetime.timedelta(days=days_in_month + 13)
+        self.calendar.set_saldos(self.store.day_balances(start.isoformat(), end.isoformat()))
 
     def _refresh_month_balance(self):
         month_start = self._selected_calendar_month()
@@ -1593,9 +1683,9 @@ class MainWindow(QMainWindow):
         info.setWordWrap(True)
         layout.addWidget(info)
 
-        self.goal_table = QTableWidget(0, 5)
+        self.goal_table = QTableWidget(0, 6)
         self.goal_table.setHorizontalHeaderLabels(
-            [tr('Priorität / Ziel'), tr('Zielbetrag'), tr('Angespart'), tr('Zieldatum'), tr('Fortschritt')])
+            [tr('Priorität / Ziel'), tr('Zielbetrag'), tr('Angespart'), tr('Zieldatum'), tr('Fortschritt'), tr('Planung')])
         self.goal_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.goal_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.goal_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -1609,6 +1699,10 @@ class MainWindow(QMainWindow):
         contrib_btn = QPushButton(tr('Einzahlen'))
         contrib_btn.clicked.connect(self._on_add_contribution)
         btn_box.addWidget(contrib_btn)
+        edit_goal_btn = QPushButton(tr('Bearbeiten'))
+        edit_goal_btn.setToolTip(tr('Zielbetrag und (optionales) Zieldatum ändern'))
+        edit_goal_btn.clicked.connect(self._on_edit_goal)
+        btn_box.addWidget(edit_goal_btn)
         del_btn = QPushButton(tr('Ziel löschen'))
         del_btn.clicked.connect(self._on_delete_goal)
         btn_box.addWidget(del_btn)
@@ -1632,11 +1726,13 @@ class MainWindow(QMainWindow):
             self.goal_table.setItem(i, 0, item)
             self.goal_table.setItem(i, 1, QTableWidgetItem(fmt_amount(g["target_amount"])))
             self.goal_table.setItem(i, 2, QTableWidgetItem(fmt_amount(g["current_amount"])))
-            self.goal_table.setItem(i, 3, QTableWidgetItem(g["target_date"] or "–"))
+            self.goal_table.setItem(i, 3, QTableWidgetItem(goal_date_text(g["target_date"])))
             fraction = int(min(100, (g["current_amount"] / g["target_amount"]) * 100)) \
                 if g["target_amount"] else 0
             progress = BarCell(fraction, theme.current()["accent"])
             self.goal_table.setCellWidget(i, 4, progress)
+            self.goal_table.setItem(i, 5, QTableWidgetItem(
+                goal_plan_text(self.store.goal_plan(g), bool(g["target_date"]))))
 
     def _selected_goal(self):
         row = self.goal_table.currentRow()
@@ -1655,6 +1751,21 @@ class MainWindow(QMainWindow):
                 if self.goal_table.item(row, 0).data(Qt.UserRole) == selected["id"]:
                     self.goal_table.selectRow(row)
                     break
+
+    def _on_edit_goal(self):
+        selected = self._selected_goal()
+        if not selected:
+            return
+        goal = next((g for g in self.store.list_goals() if g["id"] == selected["id"]), None)
+        if goal is None:
+            return
+        dialog = GoalDialog(self, goal=goal)
+        if dialog.exec() == GoalDialog.Accepted:
+            data = dialog.get_data()
+            if data:
+                self.store.update_goal(goal["id"], data["target_amount"], data["target_date"])
+                self._refresh_goals_tab()
+                self._refresh_dashboard()
 
     def _on_add_goal(self):
         dialog = GoalDialog(self)
@@ -2071,9 +2182,17 @@ class MainWindow(QMainWindow):
             status = (tr('Bestehendes Sparziel „Notgroschen“: {0} von aktuell {1} angespart.').format(fmt_amount(existing['current_amount']), fmt_amount(existing['target_amount'])))
         else:
             status = tr('Noch kein Sparziel „Notgroschen“ angelegt.')
-        self.notgroschen_preview_label.setText(
-            tr('Zielbetrag bei {0} Monaten Fixkosten: {1}\n{2}').format(months, fmt_amount(target), status)
-        )
+        text = tr('Zielbetrag bei {0} Monaten Fixkosten: {1}\n{2}').format(months, fmt_amount(target), status)
+        text += self._coverage_text()
+        self.notgroschen_preview_label.setText(text)
+
+    def _coverage_text(self):
+        cov = self.store.emergency_coverage()
+        if not cov or not cov["fixed_months"] or cov["amount"] <= 0:
+            return ""
+        if cov["total_months"]:
+            return "\n" + tr('Abgesichert: {0} – das reicht für {1} Monate Fixkosten (bei deinen durchschnittlichen Gesamtausgaben: {2} Monate).').format(fmt_amount(cov["amount"]), f"{cov['fixed_months']:.1f}", f"{cov['total_months']:.1f}")
+        return "\n" + tr('Abgesichert: {0} – das reicht für {1} Monate Fixkosten.').format(fmt_amount(cov["amount"]), f"{cov['fixed_months']:.1f}")
 
     def _on_create_or_update_notgroschen(self):
         fixed = self.planning_fixed_costs_spin.value()
@@ -3637,7 +3756,13 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            result = self.store.import_transactions_csv(path)
+            dialog = CsvImportDialog(self, self.store, path)
+            if not dialog.combos["date"].count() > 1:
+                raise ValueError(tr('Datei enthält keine Kopfzeile.'))
+            if dialog.exec() != QDialog.Accepted:
+                return
+            result = self.store.import_transactions_csv(
+                path, mapping=dialog.get_mapping(), remember=dialog.remember())
         except Exception as exc:
             QMessageBox.critical(self, tr('Fehler'), tr('CSV konnte nicht gelesen werden:\n{0}').format(exc))
             return
@@ -3647,6 +3772,8 @@ class MainWindow(QMainWindow):
             summary += tr(', {0} bereits vorhanden (nicht doppelt angelegt)').format(result['duplicates'])
         if result["skipped"]:
             summary += tr(', {0} übersprungen').format(result['skipped'])
+        if result.get("by_rule"):
+            summary += tr(', {0} per Kategorie-Regel zugeordnet').format(result['by_rule'])
         self.export_status_label.setText(tr('CSV importiert von: {0} – {1}.').format(path, summary))
 
         detail_lines = "\n".join(_localize_import_error(e) for e in result["errors"][:15])

@@ -793,12 +793,15 @@ class FinanceStore:
             GROUP BY c.id
             ORDER BY c.name
         """, self.period_bounds(month))
+        carry = self._budget_carry(month) if self.get_budget_carryover() else {}
         rows = []
         for r in cur.fetchall():
             limit, source = effective.get(r["category_id"], (None, None))
+            extra = carry.get(r["category_id"], 0.0) if limit else 0.0
             rows.append({
                 "category_id": r["category_id"], "category_name": r["category_name"],
-                "icon": r["icon"], "limit_amount": limit, "spent": r["spent"],
+                "icon": r["icon"], "limit_amount": (limit + extra) if limit else limit,
+                "base_limit": limit, "carry": extra, "spent": r["spent"],
                 "inherited_from": source if source and source != month else None,
             })
         return rows
@@ -1565,7 +1568,11 @@ class FinanceStore:
             self.conn.backup(dest)  # konsistent, auch bei offener Verbindung
         finally:
             dest.close()
-        for old in sorted(self.backup_dir.glob("finanzen-*.db"))[:-self.BACKUP_KEEP]:
+        plain = re.compile(r"^finanzen-\d{8}-\d{6}\.db$")
+        files = sorted(self.backup_dir.glob("finanzen-*.db"))
+        daily = [f for f in files if plain.match(f.name)]
+        labelled = [f for f in files if not plain.match(f.name)]
+        for old in daily[:-self.get_backup_keep()] + labelled[:-self.BACKUP_LABELLED_KEEP]:
             old.unlink(missing_ok=True)
         return target
 
@@ -2587,6 +2594,413 @@ class FinanceStore:
             return None
         return self.conn.execute("SELECT * FROM categories WHERE id = ?",
                                  (best["category_id"],)).fetchone()
+
+    # -- Vermögensverlauf, Auffälligkeiten, Vorschau, Suchansichten, Freibetrag ----
+
+    def wealth_history(self, months=12, today=None, forecast_months=0):
+        """Gesamtvermögen (alle Konten inkl. Notgroschen-Unterkonto) jeweils zum
+        Monatsende der letzten `months` Monate; der letzte Punkt ist heute.
+        Punkte vor dem Stichtag des Startguthabens fehlen. Mit
+        `forecast_months` > 0 kommt eine Hochrechnung aus cashflow_forecast()
+        dazu (nur eine Fortschreibung, keine Vorhersage).
+
+        Rückgabe: {"points": [{"date", "month", "total", "giro", "pocket"}],
+        "forecast": [{"month", "date", "total"}], "change": Differenz erster
+        zu letztem Punkt} oder None ohne Startguthaben."""
+        today = today or datetime.date.today()
+        breakdown = self.get_balance_breakdown()
+        if breakdown is None:
+            return None
+        _, ref = self.get_starting_balance()
+        ref_date = datetime.date.fromisoformat(ref) if ref else None
+        pocket_goal = self.get_goal_by_name("Notgroschen") if self.notgroschen_pocket_enabled() else None
+        accounts = self.list_accounts()
+        first = today.replace(day=1)
+        points = []
+        for k in range(months - 1, -1, -1):
+            start = add_months(first, -k)
+            end = add_months(start, 1) - datetime.timedelta(days=1)
+            day = min(end, today)
+            if ref_date and day < ref_date:
+                continue
+            if day == today:
+                total, giro, pocket = breakdown["total"], breakdown["giro"], breakdown["pocket"]
+            else:
+                giro = self.get_account_balance(self.default_account_id(), day) or 0.0
+                total = giro
+                for acc in accounts:
+                    if not acc["is_default"]:
+                        total += self.get_account_balance(acc["id"], day) or 0.0
+                pocket = 0.0
+                if pocket_goal:
+                    pocket = float(self.conn.execute(
+                        "SELECT COALESCE(SUM(amount), 0) FROM savings_contributions "
+                        "WHERE goal_id = ? AND date <= ?", (pocket_goal["id"], day.isoformat())).fetchone()[0])
+                    pocket = max(0.0, round(pocket, 2))
+                total = round(total + pocket, 2)
+            points.append({"date": day.isoformat(), "month": start.strftime("%Y-%m"),
+                           "total": round(total, 2), "giro": round(giro, 2), "pocket": round(pocket, 2)})
+        forecast = []
+        if forecast_months and points:
+            fc = self.cashflow_forecast(months=forecast_months, today=today)
+            if fc:
+                for p in fc["months"]:
+                    ms = datetime.date.fromisoformat(p["month"] + "-01")
+                    forecast.append({"month": p["month"], "total": round(p["balance"] + breakdown["pocket"], 2),
+                                     "date": (add_months(ms, 1) - datetime.timedelta(days=1)).isoformat()})
+        change = round(points[-1]["total"] - points[0]["total"], 2) if len(points) > 1 else 0.0
+        return {"points": points, "forecast": forecast, "change": change}
+
+    def monthly_trend_prev_year(self, num_months=6, end_month=None):
+        """Wie monthly_trend, jeder Eintrag zusätzlich mit prev_income/prev_expense
+        des gleichen Zeitraums ein Jahr früher (Vorjahres-Marker im Diagramm)."""
+        trend = self.monthly_trend(num_months, end_month)
+        for entry in trend:
+            month_date = datetime.datetime.strptime(entry["month"], "%Y-%m").date()
+            prev = self.monthly_trend(1, add_months(month_date, -12).strftime("%Y-%m"))[0]
+            entry["prev_income"], entry["prev_expense"] = prev["income"], prev["expense"]
+        return trend
+
+    def spending_anomalies(self, month=None, lookback=6, min_ratio=1.3, min_diff=20.0,
+                           min_history=3, today=None):
+        """Kategorien, in denen die Ausgaben im Zeitraum deutlich über dem
+        Durchschnitt der vorherigen (bis zu `lookback`) Zeiträume mit Ausgaben
+        liegen. Gebraucht werden mindestens `min_history` Vergleichszeiträume.
+        Sparkategorien zählen nicht. Bei einem laufenden Zeitraum ist der Ist-
+        Wert noch unvollständig – ein Treffer ist dann erst recht auffällig.
+
+        Liste von dicts (category_id, category_name, icon, spent, average, diff,
+        ratio, new), größte Abweichung zuerst."""
+        month = month or self.current_period(today)
+        history = []
+        for back in range(1, lookback + 1):
+            key = self.shift_period(month, -back)
+            start, end = self.period_bounds(key)
+            row = self.conn.execute(
+                "SELECT COUNT(*) FROM transactions WHERE date >= ? AND date < ? AND amount < 0 "
+                "AND category_id NOT IN (SELECT id FROM categories WHERE is_savings = 1)",
+                (start, end)).fetchone()
+            if row[0]:
+                history.append(key)
+        if len(history) < min_history:
+            return []
+
+        def per_category(key, upto=None):
+            start, end = self.period_bounds(key)
+            if upto:  # nur Gebuchtes bis heute, nicht schon eingetragene künftige Buchungen
+                end = min(end, (upto + datetime.timedelta(days=1)).isoformat())
+            return {r["category_id"]: float(r["total"]) for r in self.conn.execute(
+                "SELECT t.category_id AS category_id, -SUM(t.amount) AS total "
+                "FROM transactions t JOIN categories c ON t.category_id = c.id "
+                "WHERE c.kind = 'ausgabe' AND c.is_savings = 0 AND t.date >= ? AND t.date < ? "
+                "GROUP BY t.category_id", (start, end))}
+
+        current = per_category(month, today or datetime.date.today())
+        sums = {}
+        for key in history:
+            for cid, total in per_category(key).items():
+                sums[cid] = sums.get(cid, 0.0) + total
+        names = {r["id"]: r for r in self.list_categories("ausgabe")}
+        out = []
+        for cid, spent in current.items():
+            if cid not in names or spent <= 0:
+                continue
+            average = sums.get(cid, 0.0) / len(history)
+            diff = spent - average
+            is_new = average <= 0.005
+            if is_new:
+                if spent < max(min_diff * 2.5, 50.0):
+                    continue
+                ratio = None
+            else:
+                ratio = spent / average
+                if ratio < min_ratio or diff < min_diff:
+                    continue
+            out.append({"category_id": cid, "category_name": names[cid]["name"],
+                        "icon": names[cid]["icon"], "spent": round(spent, 2),
+                        "average": round(average, 2), "diff": round(diff, 2),
+                        "ratio": ratio, "new": is_new})
+        out.sort(key=lambda a: a["diff"], reverse=True)
+        return out
+
+    def upcoming_bookings(self, days=30, today=None):
+        """Alle schon eingetragenen Buchungen des Standardkontos nach heute bis
+        in `days` Tagen (auch aus wiederkehrenden Vorlagen) samt laufendem
+        Kontostand danach. Rückgabe: {"start_balance", "items", "lowest",
+        "first_negative", "end_balance", "days"} oder None ohne Startguthaben.
+        lowest/first_negative: {"date", "balance"} bzw. None."""
+        today = today or datetime.date.today()
+        start_balance = self.get_current_account_balance(today.isoformat())
+        if start_balance is None:
+            return None
+        until = today + datetime.timedelta(days=days)
+        self.ensure_horizon(until)
+        acc_id = self.default_account_id()
+        rows = self.conn.execute("""
+            SELECT t.id, t.date, t.amount, t.description, t.recurring_template_id,
+                   c.name AS category_name, c.icon, c.is_savings
+            FROM transactions t JOIN categories c ON t.category_id = c.id
+            WHERE t.date > ? AND t.date <= ? AND (t.account_id = ? OR t.account_id IS NULL)
+            ORDER BY t.date, t.id
+        """, (today.isoformat(), until.isoformat(), acc_id)).fetchall()
+        balance = float(start_balance)
+        items = []
+        lowest = {"date": today.isoformat(), "balance": round(balance, 2)}
+        first_negative = {"date": today.isoformat(), "balance": round(balance, 2)} if balance < 0 else None
+        for r in rows:
+            balance = round(balance + r["amount"], 2)
+            items.append({"id": r["id"], "date": r["date"], "amount": r["amount"],
+                          "description": r["description"] or "", "category_name": r["category_name"],
+                          "icon": r["icon"], "recurring": r["recurring_template_id"] is not None,
+                          "savings": bool(r["is_savings"]), "balance": balance})
+            if balance < lowest["balance"]:
+                lowest = {"date": r["date"], "balance": balance}
+            if first_negative is None and balance < 0:
+                first_negative = {"date": r["date"], "balance": balance}
+        return {"start_balance": round(float(start_balance), 2), "items": items, "lowest": lowest,
+                "first_negative": first_negative, "end_balance": round(balance, 2), "days": days}
+
+    # -- Optionaler Budget-Übertrag ----------------------------------------------
+
+    def get_budget_carryover(self):
+        """True, wenn nicht ausgegebenes Budget in den nächsten Zeitraum
+        mitgenommen wird (Standard: aus)."""
+        return self.get_setting("budget_carryover", "0") == "1"
+
+    def set_budget_carryover(self, enabled):
+        self.set_setting("budget_carryover", "1" if enabled else "0")
+
+    BUDGET_CARRY_MONTHS = 12  # so weit zurück wird der Übertrag aufgerollt
+
+    def _budget_carry(self, month):
+        """{category_id: Übertrag} aus den vorherigen Zeiträumen: Was von
+        Limit + eigenem Übertrag übrig blieb (nie negativ – Überziehungen werden
+        nicht in den Folgemonat geschoben)."""
+        carry = {}
+        for back in range(self.BUDGET_CARRY_MONTHS, 0, -1):
+            key = self.shift_period(month, -back)
+            effective = self._effective_budgets(key)
+            start, end = self.period_bounds(key)
+            spent = {r["category_id"]: float(r["total"]) for r in self.conn.execute(
+                "SELECT category_id, SUM(-amount) AS total FROM transactions "
+                "WHERE date >= ? AND date < ? GROUP BY category_id", (start, end))}
+            nxt = {}
+            for cid, (limit, _src) in effective.items():
+                left = limit + carry.get(cid, 0.0) - spent.get(cid, 0.0)
+                if left > 0.005:
+                    nxt[cid] = round(left, 2)
+            carry = nxt
+        return carry
+
+    # -- Gespeicherte Suchen ---------------------------------------------------------
+
+    def list_saved_searches(self):
+        """[{"name", "filters"}] – die Filter sind ein frei wählbares dict der
+        Oberfläche (text, category_id, kind, date_from, date_to, min_amount,
+        max_amount, tag)."""
+        try:
+            data = json.loads(self.get_setting("saved_searches", "[]") or "[]")
+        except ValueError:
+            return []
+        return [d for d in data if isinstance(d, dict) and d.get("name")]
+
+    def save_search(self, name, filters):
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("Name fehlt")
+        items = [d for d in self.list_saved_searches() if d["name"].casefold() != name.casefold()]
+        items.append({"name": name, "filters": dict(filters or {})})
+        items.sort(key=lambda d: d["name"].casefold())
+        self.set_setting("saved_searches", json.dumps(items, ensure_ascii=False))
+
+    def delete_saved_search(self, name):
+        items = [d for d in self.list_saved_searches() if d["name"].casefold() != (name or "").casefold()]
+        self.set_setting("saved_searches", json.dumps(items, ensure_ascii=False))
+
+    # -- Kategorie-Regeln auf vorhandene Buchungen -----------------------------------
+
+    def apply_rules_to_existing(self, dry_run=True):
+        """Wendet die Kategorie-Regeln auf Buchungen an, die noch in einer
+        „Sonstige …“-Sammelkategorie liegen. Bewusst gewählte andere Kategorien
+        bleiben unangetastet. Mit dry_run=True wird nur aufgelistet.
+        Liste von dicts (id, date, description, amount, from_name, to_id, to_name)."""
+        out = []
+        rows = self.conn.execute("""
+            SELECT t.id, t.date, t.amount, t.description, t.category_id, c.name AS cname, c.kind
+            FROM transactions t JOIN categories c ON t.category_id = c.id
+            WHERE c.name LIKE 'Sonstige%' ORDER BY t.date DESC, t.id DESC
+        """).fetchall()
+        for r in rows:
+            target = self.suggest_category(r["description"])
+            if target is None or target["id"] == r["category_id"]:
+                continue
+            if (r["amount"] < 0) != (target["kind"] == "ausgabe"):
+                continue
+            out.append({"id": r["id"], "date": r["date"], "description": r["description"] or "",
+                        "amount": r["amount"], "from_name": r["cname"],
+                        "to_id": target["id"], "to_name": target["name"]})
+        if out and not dry_run:
+            self.conn.executemany("UPDATE transactions SET category_id = ? WHERE id = ?",
+                                  [(o["to_id"], o["id"]) for o in out])
+            self.conn.commit()
+        return out
+
+    # -- Duplikate finden ---------------------------------------------------------------
+
+    def find_duplicate_groups(self, limit=200):
+        """Gruppen von Buchungen mit gleichem Datum, Betrag und gleicher
+        Beschreibung (ohne Beachtung von Groß-/Kleinschreibung). Wiederkehrende
+        Buchungen derselben Vorlage zählen nicht. Liste von dicts (date, amount,
+        description, rows) – rows sind dicts mit id, category_name, icon."""
+        groups = self.conn.execute("""
+            SELECT date, ROUND(amount, 2) AS amount, LOWER(TRIM(COALESCE(description, ''))) AS d,
+                   COUNT(*) AS n
+            FROM transactions GROUP BY date, ROUND(amount, 2), LOWER(TRIM(COALESCE(description, '')))
+            HAVING n > 1 ORDER BY date DESC LIMIT ?
+        """, (limit,)).fetchall()
+        out = []
+        for g in groups:
+            rows = [dict(r) for r in self.conn.execute("""
+                SELECT t.id, t.description, t.recurring_template_id, t.account_id,
+                       c.name AS category_name, c.icon
+                FROM transactions t JOIN categories c ON t.category_id = c.id
+                WHERE t.date = ? AND ROUND(t.amount, 2) = ?
+                  AND LOWER(TRIM(COALESCE(t.description, ''))) = ? ORDER BY t.id
+            """, (g["date"], g["amount"], g["d"]))]
+            templates = [r["recurring_template_id"] for r in rows if r["recurring_template_id"]]
+            if len(rows) < 2 or (templates and len(set(templates)) == 1 and len(templates) == len(rows)):
+                continue
+            out.append({"date": g["date"], "amount": g["amount"],
+                        "description": rows[0]["description"] or "", "rows": rows})
+        return out
+
+    # -- Backups verwalten -------------------------------------------------------------
+
+    BACKUP_LABELLED_KEEP = 5  # Sicherungen „vor-Update“ u. Ä. getrennt von den täglichen
+
+    def get_backup_keep(self):
+        try:
+            return max(3, min(90, int(self.get_setting("backup_keep", str(self.BACKUP_KEEP)))))
+        except (TypeError, ValueError):
+            return self.BACKUP_KEEP
+
+    def set_backup_keep(self, count):
+        self.set_setting("backup_keep", max(3, min(90, int(count))))
+
+    def list_db_backups(self):
+        """Vorhandene Datenbank-Sicherungen, neueste zuerst: dicts mit path, name,
+        size, mtime (datetime) und label ('' = tägliche automatische Sicherung)."""
+        out = []
+        if not self.backup_dir.exists():
+            return out
+        for p in self.backup_dir.glob("finanzen-*.db"):
+            m = re.match(r"^finanzen-(\d{8})-(\d{6})(?:-(.+))?\.db$", p.name)
+            if not m:
+                continue
+            stat = p.stat()
+            out.append({"path": p, "name": p.name, "size": stat.st_size,
+                        "mtime": datetime.datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S"),
+                        "label": m.group(3) or ""})
+        out.sort(key=lambda b: b["name"], reverse=True)
+        return out
+
+    def restore_db_backup(self, path):
+        """Spielt eine Sicherung in die geöffnete Datenbank zurück. Vorher
+        entsteht automatisch eine Sicherung des aktuellen Stands („vor-
+        Wiederherstellung“). Wirft ValueError, wenn die Datei keine Plutos-
+        Datenbank ist."""
+        path = Path(path)
+        try:
+            probe = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            try:
+                tables = {r[0] for r in probe.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if not {"transactions", "categories"} <= tables:
+                    raise ValueError("Keine Plutos-Datenbank")
+                probe.execute("PRAGMA schema_version").fetchone()
+            finally:
+                probe.close()
+        except sqlite3.Error as exc:
+            raise ValueError(f"Keine gültige Datenbank: {exc}") from exc
+        self.create_db_backup(force=True, label="vor-Wiederherstellung")
+        self.conn.commit()
+        src = sqlite3.connect(str(path))
+        try:
+            src.backup(self.conn)
+        finally:
+            src.close()
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self._create_schema()
+        self._migrate_schema()
+        self._generated_horizon = None
+
+    # -- Sparplan-Vergleich & Kaufkraft ---------------------------------------------------
+
+    @staticmethod
+    def real_value(value, years, inflation_percent=2.0):
+        """Betrag in heutiger Kaufkraft: `value` nach `years` Jahren, abgezinst
+        mit der Inflationsrate."""
+        return round(value / (1 + inflation_percent / 100.0) ** years, 2)
+
+    def compare_etf_plans(self, plan_ids, inflation_percent=2.0, **tax_options):
+        """Stellt gespeicherte ETF-Sparpläne nebeneinander (Rechenbeispiel, keine
+        Empfehlung). Je Plan: id, name, years, monthly, annual_return, series
+        (Jahr für Jahr: year, invested, value, real_value), invested, value,
+        tax, value_after_tax, real_value_after_tax. Die Reihenfolge folgt
+        `plan_ids`; unbekannte IDs werden übersprungen. tax_options:
+        teilfreistellung_percent, kapitalertragsteuer_percent, soli_percent,
+        sparerpauschbetrag."""
+        by_id = {p["id"]: p for p in self.list_etf_plans()}
+        out = []
+        for pid in plan_ids:
+            plan = by_id.get(pid)
+            if plan is None:
+                continue
+            series = self.project_etf_plan(
+                plan["monthly_amount"], plan["annual_return_percent"], plan["duration_years"],
+                annual_increase_percent=plan["annual_increase_percent"] or 0,
+                max_monthly_amount=plan["max_monthly_amount"])
+            for row in series:
+                row["real_value"] = self.real_value(row["value"], row["year"], inflation_percent)
+            final = series[-1]
+            tax = self.apply_german_capital_gains_tax(final["value"], final["invested"], **tax_options)
+            after = tax.get("value_after_tax")
+            out.append({"id": plan["id"], "name": plan["name"], "years": plan["duration_years"],
+                        "monthly": plan["monthly_amount"], "annual_return": plan["annual_return_percent"],
+                        "series": series, "invested": final["invested"], "value": final["value"],
+                        "tax": tax.get("final_tax", tax.get("tax")), "value_after_tax": after,
+                        "real_value_after_tax": self.real_value(after, plan["duration_years"], inflation_percent)})
+        return out
+
+    # -- Freibetrag (Sparer-Pauschbetrag) je Jahr ------------------------------------------
+
+    def get_freibetrag(self, year=None):
+        """Freistellungsaufträge eines Jahres: {"year", "configured", "depots":
+        [{"name", "allowance", "used"}], "total_allowance", "total_used",
+        "remaining"}. `used` ist der bereits verbrauchte Betrag laut
+        Steuerbescheinigung der Bank – von Hand zu pflegen."""
+        year = int(year or datetime.date.today().year)
+        raw = self.get_setting(f"freibetrag_{year}")
+        depots = []
+        if raw:
+            try:
+                for d in json.loads(raw):
+                    depots.append({"name": str(d.get("name", "")).strip() or "Depot",
+                                   "allowance": max(0.0, float(d.get("allowance", 0))),
+                                   "used": max(0.0, float(d.get("used", 0)))})
+            except (ValueError, TypeError, AttributeError):
+                depots = []
+        total_allowance = round(sum(d["allowance"] for d in depots), 2)
+        total_used = round(sum(min(d["used"], d["allowance"]) for d in depots), 2)
+        return {"year": year, "configured": raw is not None, "depots": depots,
+                "total_allowance": total_allowance, "total_used": total_used,
+                "remaining": round(total_allowance - total_used, 2)}
+
+    def set_freibetrag(self, year, depots):
+        clean = [{"name": str(d.get("name", "")).strip() or "Depot",
+                  "allowance": round(max(0.0, float(d.get("allowance", 0))), 2),
+                  "used": round(max(0.0, float(d.get("used", 0))), 2)} for d in depots]
+        self.set_setting(f"freibetrag_{int(year)}", json.dumps(clean, ensure_ascii=False))
 
     # -- Cashflow-Vorschau --------------------------------------------------------
 

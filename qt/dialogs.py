@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QComboBox, QDoubleSpinBox, QDateEdit, QCheckBox, QPushButton,
     QDialogButtonBox, QTableWidget, QTableWidgetItem, QHeaderView,
-    QAbstractItemView, QToolButton, QToolTip, QMessageBox, QWidget,
+    QAbstractItemView, QToolButton, QToolTip, QMessageBox, QWidget, QSpinBox,
 )
 from PySide6.QtCore import Qt, QDate
 
@@ -867,6 +867,10 @@ class CategoryRulesDialog(QDialog):
             btn = QPushButton(label)
             btn.clicked.connect(handler)
             btn_box.addWidget(btn)
+        apply_btn = QPushButton(tr('Auf vorhandene Buchungen anwenden…'))
+        apply_btn.setToolTip(tr('Sortiert bereits gebuchte Einträge um, die noch in einer „Sonstige …“-Kategorie liegen'))
+        apply_btn.clicked.connect(self._on_apply_existing)
+        btn_box.addWidget(apply_btn)
         btn_box.addStretch()
 
         test_row = QHBoxLayout()
@@ -947,6 +951,311 @@ class CategoryRulesDialog(QDialog):
         if selected:
             self.store.delete_category_rule(selected[0])
             self._refresh()
+
+    def _on_apply_existing(self):
+        dialog = ApplyRulesDialog(self, self.store)
+        if dialog.changes and dialog.exec() == QDialog.Accepted:
+            count = len(self.store.apply_rules_to_existing(dry_run=False))
+            notify_main_window(self)
+            QMessageBox.information(self, tr('Regeln anwenden'),
+                                    tr('{0} Buchungen wurden umsortiert.').format(count))
+        elif not dialog.changes:
+            QMessageBox.information(self, tr('Regeln anwenden'),
+                                    tr('Es gibt keine Buchungen in „Sonstige …“-Kategorien, auf die eine Regel passt.'))
+
+
+def notify_main_window(widget):
+    """Lässt das Hauptfenster nach Änderungen an Buchungen alle Ansichten neu
+    laden (Dialoge kennen das Hauptfenster nur über die Eltern-Kette)."""
+    w = widget
+    while w is not None:
+        if hasattr(w, "_after_transactions_changed"):
+            w._after_transactions_changed()
+            for name in ("_refresh_dashboard", "_refresh_stats", "_refresh_goals_tab"):
+                getattr(w, name, lambda: None)()
+            return
+        w = w.parent()
+
+
+class ApplyRulesDialog(QDialog):
+    """Vorschau: welche Buchungen würden durch die Regeln umsortiert?"""
+
+    def __init__(self, parent, store: FinanceStore):
+        super().__init__(parent)
+        self.setWindowTitle(tr('Regeln auf vorhandene Buchungen anwenden'))
+        self.resize(640, 420)
+        self.changes = store.apply_rules_to_existing(dry_run=True)
+        layout = QVBoxLayout(self)
+        note = QLabel(tr('Betroffen sind nur Buchungen, die noch in einer „Sonstige …“-Kategorie liegen und zu denen eine Regel passt. Bewusst gewählte andere Kategorien bleiben unverändert. Vorschau – es wird erst mit „Anwenden“ etwas geändert.'))
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        self.table = QTableWidget(len(self.changes), 4)
+        self.table.setHorizontalHeaderLabels([tr('Datum'), tr('Beschreibung'), tr('Betrag'), tr('Kategorie (alt → neu)')])
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        for row, c in enumerate(self.changes):
+            day = datetime.date.fromisoformat(c["date"])
+            cells = [day.strftime("%d.%m.%Y"), c["description"], fmt_amount(c["amount"]),
+                     f"{c['from_name']} → {c['to_name']}"]
+            for col, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                if col == 2:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.table.setItem(row, col, item)
+        layout.addWidget(self.table)
+        layout.addWidget(QLabel(tr('{0} Buchungen würden umsortiert.').format(len(self.changes))))
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText(tr('Anwenden'))
+        buttons.button(QDialogButtonBox.Cancel).setText(tr('Abbrechen'))
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
+class DuplicatesDialog(QDialog):
+    """Findet Buchungen mit gleichem Datum, Betrag und gleicher Beschreibung."""
+
+    def __init__(self, parent, store: FinanceStore):
+        super().__init__(parent)
+        self.store = store
+        self.changed = False
+        self.setWindowTitle(tr('Doppelte Buchungen'))
+        self.resize(720, 460)
+        layout = QVBoxLayout(self)
+        note = QLabel(tr('Gezeigt werden Buchungen mit gleichem Datum, gleichem Betrag und gleicher Beschreibung. Das kann Absicht sein (z. B. zweimal derselbe Einkauf) – prüfe es und lösche nur echte Doppelte.'))
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels([tr('Datum'), tr('Beschreibung'), tr('Kategorie'), tr('Betrag'), ""])
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        layout.addWidget(self.table)
+        self.status = QLabel()
+        layout.addWidget(self.status)
+        close_row = QHBoxLayout()
+        layout.addLayout(close_row)
+        close_row.addStretch()
+        close_btn = QPushButton(tr('Schließen'))
+        close_btn.clicked.connect(self.accept)
+        close_row.addWidget(close_btn)
+        self._reload()
+
+    def _reload(self):
+        groups = self.store.find_duplicate_groups()
+        rows = [(g, r) for g in groups for r in g["rows"]]
+        self.table.setRowCount(len(rows))
+        shade = self.palette().alternateBase().color()
+        for i, (g, r) in enumerate(rows):
+            day = datetime.date.fromisoformat(g["date"])
+            marker = "🔁 " if r.get("recurring_template_id") else ""
+            cells = [day.strftime("%d.%m.%Y"), marker + (r["description"] or ""),
+                     f"{r['icon']} {r['category_name']}", fmt_amount(g["amount"])]
+            odd = groups.index(g) % 2 == 1
+            for col, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                if col == 3:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if odd:
+                    item.setBackground(shade)
+                self.table.setItem(i, col, item)
+            btn = QPushButton(tr('Diese Buchung löschen'))
+            btn.clicked.connect(lambda _c=False, tx=r["id"]: self._delete(tx))
+            self.table.setCellWidget(i, 4, btn)
+        self.status.setText(tr('{0} Gruppen mit möglichen Duplikaten.').format(len(groups)) if groups
+                            else tr('Keine doppelten Buchungen gefunden.'))
+
+    def _delete(self, tx_id):
+        self.store.delete_transaction(tx_id)
+        self.changed = True
+        self._reload()
+        notify_main_window(self)
+
+
+class BackupsDialog(QDialog):
+    """Datenbank-Sicherungen ansehen, Anzahl festlegen, eine zurückspielen."""
+
+    def __init__(self, parent, store: FinanceStore):
+        super().__init__(parent)
+        self.store = store
+        self.restored = False
+        self.setWindowTitle(tr('Sicherungen verwalten'))
+        self.resize(560, 440)
+        layout = QVBoxLayout(self)
+        note = QLabel(tr('Plutos sichert die Datenbank beim ersten Start eines Tages in {0}. Vor einem Update oder einer Wiederherstellung entsteht zusätzlich eine eigene Sicherung.').format(store.backup_dir))
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        keep_row = QHBoxLayout()
+        layout.addLayout(keep_row)
+        keep_row.addWidget(QLabel(tr('Tägliche Sicherungen behalten:')))
+        self.keep_spin = QSpinBox()
+        self.keep_spin.setRange(3, 90)
+        self.keep_spin.setValue(store.get_backup_keep())
+        self.keep_spin.valueChanged.connect(self._on_keep_changed)
+        keep_row.addWidget(self.keep_spin)
+        keep_row.addWidget(make_help_button(
+            tr('Ältere tägliche Sicherungen werden beim nächsten Backup gelöscht. Sicherungen mit Zusatz (z. B. „vor-Update“) werden getrennt gezählt – es bleiben die letzten {0}.').format(store.BACKUP_LABELLED_KEEP)))
+        keep_row.addStretch()
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels([tr('Zeitpunkt'), tr('Größe'), tr('Art')])
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        layout.addWidget(self.table)
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
+        restore_btn = QPushButton(tr('Diese Sicherung wiederherstellen…'))
+        restore_btn.clicked.connect(self._on_restore)
+        buttons.addWidget(restore_btn)
+        buttons.addStretch()
+        close_btn = QPushButton(tr('Schließen'))
+        close_btn.clicked.connect(self.accept)
+        buttons.addWidget(close_btn)
+        self._reload()
+
+    def _reload(self):
+        self.backups = self.store.list_db_backups()
+        self.table.setRowCount(len(self.backups))
+        for i, b in enumerate(self.backups):
+            size = b["size"] / 1024
+            size_text = f"{size / 1024:.1f} MB" if size >= 1024 else f"{size:.0f} KB"
+            cells = [b["mtime"].strftime("%d.%m.%Y %H:%M:%S"), size_text,
+                     b["label"] or tr('täglich (automatisch)')]
+            for col, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                if col == 1:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.table.setItem(i, col, item)
+
+    def _on_keep_changed(self, value):
+        self.store.set_backup_keep(value)
+
+    def _on_restore(self):
+        row = self.table.currentRow()
+        if row < 0:
+            QMessageBox.information(self, tr('Sicherung wiederherstellen'), tr('Bitte zuerst eine Sicherung markieren.'))
+            return
+        backup = self.backups[row]
+        answer = QMessageBox.warning(
+            self, tr('Sicherung wiederherstellen'),
+            tr('Alle jetzigen Daten werden durch den Stand vom {0} ersetzt. Alles, was danach eingetragen wurde, geht dabei verloren. Vorher legt Plutos eine Sicherung des jetzigen Stands an („vor-Wiederherstellung“). Fortfahren?').format(
+                backup["mtime"].strftime("%d.%m.%Y %H:%M")),
+            QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel)
+        if answer != QMessageBox.Ok:
+            return
+        try:
+            self.store.restore_db_backup(backup["path"])
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, tr('Sicherung wiederherstellen'),
+                                tr('Wiederherstellung nicht möglich: {0}').format(exc))
+            return
+        self.restored = True
+        self._reload()
+        QMessageBox.information(self, tr('Sicherung wiederherstellen'), tr('Die Sicherung wurde wiederhergestellt.'))
+        self.accept()
+
+
+class FreibetragDialog(QDialog):
+    """Freistellungsaufträge und verbrauchten Freibetrag je Jahr pflegen."""
+
+    def __init__(self, parent, store: FinanceStore, year=None):
+        super().__init__(parent)
+        self.store = store
+        self.year = int(year or datetime.date.today().year)
+        self._drafts = {}  # Jahr -> bearbeitete Zeilen (erst mit OK gespeichert)
+        self.setWindowTitle(tr('Freibetrag verwalten'))
+        self.resize(560, 380)
+        layout = QVBoxLayout(self)
+        note = QLabel(tr('Trage je Depot/Bank den Freistellungsauftrag ein und, wie viel davon schon verbraucht ist (laut Steuerbescheinigung oder Online-Banking – von Hand zu pflegen). Plutos rechnet daraus den Rest. Das ist eine Gedankenstütze, keine Steuerberatung.'))
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        year_row = QHBoxLayout()
+        layout.addLayout(year_row)
+        year_row.addWidget(QLabel(tr('Jahr:')))
+        self.year_spin = QSpinBox()
+        self.year_spin.setRange(2000, 2100)
+        self.year_spin.setValue(self.year)
+        self.year_spin.valueChanged.connect(self._on_year_changed)
+        year_row.addWidget(self.year_spin)
+        year_row.addStretch()
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels([tr('Depot / Bank'), tr('Freistellungsauftrag'), tr('Verbraucht')])
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        layout.addWidget(self.table)
+        row_btns = QHBoxLayout()
+        layout.addLayout(row_btns)
+        add_btn = QPushButton(tr('Depot hinzufügen'))
+        add_btn.clicked.connect(lambda: self._add_row("", 0.0, 0.0))
+        row_btns.addWidget(add_btn)
+        del_btn = QPushButton(tr('Markiertes entfernen'))
+        del_btn.clicked.connect(self._remove_row)
+        row_btns.addWidget(del_btn)
+        row_btns.addStretch()
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText(tr('Speichern'))
+        buttons.button(QDialogButtonBox.Cancel).setText(tr('Abbrechen'))
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._load_year(self.year)
+
+    def _spin(self, value):
+        spin = QDoubleSpinBox()
+        spin.setRange(0, 1_000_000)
+        spin.setDecimals(2)
+        spin.setSuffix(" €")
+        spin.setValue(value)
+        return spin
+
+    def _add_row(self, name, allowance, used):
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        self.table.setItem(row, 0, QTableWidgetItem(name))
+        self.table.setCellWidget(row, 1, self._spin(allowance))
+        self.table.setCellWidget(row, 2, self._spin(used))
+
+    def _remove_row(self):
+        row = self.table.currentRow()
+        if row >= 0:
+            self.table.removeRow(row)
+
+    def _rows(self):
+        out = []
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            out.append({"name": item.text() if item else "",
+                        "allowance": self.table.cellWidget(row, 1).value(),
+                        "used": self.table.cellWidget(row, 2).value()})
+        return out
+
+    def _load_year(self, year):
+        self.table.setRowCount(0)
+        rows = self._drafts.get(year)
+        if rows is None:
+            rows = self.store.get_freibetrag(year)["depots"]
+        for d in rows:
+            self._add_row(d["name"], d["allowance"], d["used"])
+        self.year = year
+
+    def _on_year_changed(self, value):
+        self._drafts[self.year] = self._rows()
+        self._load_year(value)
+
+    def _save(self):
+        self._drafts[self.year] = self._rows()
+        for year, rows in self._drafts.items():
+            self.store.set_freibetrag(year, rows)
+        self.accept()
 
 
 class QuickTemplatesDialog(QDialog):

@@ -64,6 +64,7 @@ from dialogs import (
     TransactionDialog, RecurringTemplatesDialog, BudgetDialog, GoalDialog,
     ContributionDialog, CategoryManagerDialog, QuickTemplatesDialog, make_help_button,
     ReminderSettingsDialog, AccountsDialog, ImportReviewDialog, CsvImportDialog,
+    DuplicatesDialog, BackupsDialog, FreibetragDialog,
 )
 
 
@@ -817,6 +818,9 @@ class MainWindow(QMainWindow):
         summary = self.store.pending_month_summary()
         if summary:
             extras.append(self._month_summary_card(summary))
+        low = self._low_balance_card(t)
+        if low:
+            extras.append(low)
         if extras:
             wrapper = QWidget()
             wrapper_lay = QVBoxLayout(wrapper)
@@ -988,8 +992,49 @@ class MainWindow(QMainWindow):
         rl.addStretch()
         grid.addWidget(rcard, 6, 3, 1, 3)
 
-        grid.setRowStretch(7, 1)
+        anomalies = self.store.spending_anomalies()
+        if anomalies:
+            grid.addWidget(self._anomalies_card(anomalies, t), 7, 0, 1, 6)
+
+        grid.setRowStretch(8, 1)
         self.dashboard_scroll.setWidget(content)
+
+    def _low_balance_card(self, t):
+        """Hinweis, wenn das Konto in den nächsten 30 Tagen unter 0 fallen könnte."""
+        up = self.store.upcoming_bookings(30)
+        if not up or not up["first_negative"]:
+            return None
+        day = datetime.date.fromisoformat(up["first_negative"]["date"])
+        card, lay = make_card()
+        self._card_header(lay, tr('Kontostand im Blick'), tr('Kommende Buchungen'), "planning")
+        msg = QLabel(tr('Kontostand könnte am {0} unter 0 fallen (voraussichtlich {1}). Grundlage sind nur schon eingetragene Buchungen.').format(
+            f"{day.day:02d}.{day.month:02d}.", fmt_amount(up["first_negative"]["balance"])))
+        msg.setWordWrap(True)
+        msg.setStyleSheet(f"color: {t['negative']}; font-weight: 600;")
+        lay.addWidget(msg)
+        return card
+
+    def _anomalies_card(self, anomalies, t):
+        """Kategorien, in denen die Ausgaben deutlich über dem üblichen Maß liegen."""
+        card, lay = make_card()
+        self._card_header(lay, tr('Auffälligkeiten'), tr('Auswertungen'), "stats")
+        for a in anomalies[:5]:
+            if a["new"]:
+                text = tr('{0} {1}: {2} – in den Vormonaten nicht vorgekommen (neu)').format(
+                    a["icon"], a["category_name"], fmt_amount(a["spent"]))
+            else:
+                text = tr('{0} {1}: {2} – Ø {3} (×{4})').format(
+                    a["icon"], a["category_name"], fmt_amount(a["spent"]), fmt_amount(a["average"]),
+                    f"{a['ratio']:.1f}".replace(".", ","))
+            lbl = QLabel(text)
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(f"color: {t['warn']};")
+            lay.addWidget(lbl)
+        hint = QLabel(tr('Verglichen mit dem Durchschnitt der bis zu 6 Vorzeiträume. Im laufenden Zeitraum kann der Wert noch steigen.'))
+        hint.setObjectName("kpiSub")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        return card
 
     # =====================================================================
     # Tab 1: Buchungen (Kalenderansicht: Monat/Woche/Jahr)
@@ -1569,6 +1614,16 @@ class MainWindow(QMainWindow):
         self.budget_period_label.setVisible(False)
         layout.addWidget(self.budget_period_label)
 
+        carry_row = QHBoxLayout()
+        self.budget_carry_check = QCheckBox(tr('Nicht ausgegebenes Budget in den nächsten Zeitraum übertragen'))
+        self.budget_carry_check.setChecked(self.store.get_budget_carryover())
+        self.budget_carry_check.toggled.connect(self._on_budget_carry_toggled)
+        carry_row.addWidget(self.budget_carry_check)
+        carry_row.addWidget(make_help_button(
+            tr('Aus: Jeder Zeitraum startet mit seinem eingestellten Budget. An: Was von Budget (inkl. Übertrag) in einem Zeitraum übrig bleibt, kommt im nächsten obendrauf – z. B. für Kleidung oder Urlaub, die man nicht jeden Monat braucht. Überziehungen werden nicht in den Folgezeitraum geschoben, und der Übertrag wird höchstens 12 Zeiträume zurück aufgerollt. Die Einstellung wirkt auf Budgettabelle, Übersicht, Erinnerungen und „Budgets im Jahr“.')))
+        carry_row.addStretch()
+        layout.addLayout(carry_row)
+
         self.budget_table = QTableWidget(0, 5)
         self.budget_table.setHorizontalHeaderLabels(
             [tr('Kategorie'), tr('Budget'), tr('Ausgegeben'), tr('Verbleibend'), tr('Fortschritt')])
@@ -1629,11 +1684,19 @@ class MainWindow(QMainWindow):
             else:
                 remaining = limit_amount - spent
                 percent = int(min(100, max(0, (spent / limit_amount) * 100))) if limit_amount else 0
-                limit_item = QTableWidgetItem(
-                    fmt_amount(limit_amount) + ("  ↺" if r["inherited_from"] else ""))
+                limit_text = fmt_amount(limit_amount) + ("  ↺" if r["inherited_from"] else "")
+                if r.get("carry", 0) > 0.005:
+                    limit_text += "\n" + tr('inkl. {0} Übertrag').format(fmt_amount(r["carry"]))
+                limit_item = QTableWidgetItem(limit_text)
+                tips = []
                 if r["inherited_from"]:
                     y, m = r["inherited_from"].split("-")
-                    limit_item.setToolTip(tr('Übernommen aus {0}').format(f"{months()[int(m) - 1]} {y}"))
+                    tips.append(tr('Übernommen aus {0}').format(f"{months()[int(m) - 1]} {y}"))
+                if r.get("carry", 0) > 0.005:
+                    tips.append(tr('Budget {0} + Übertrag {1} aus den Vorzeiträumen').format(
+                        fmt_amount(r["base_limit"]), fmt_amount(r["carry"])))
+                if tips:
+                    limit_item.setToolTip("\n".join(tips))
                 self.budget_table.setItem(i, 1, limit_item)
                 self.budget_table.setItem(i, 2, QTableWidgetItem(fmt_amount(spent)))
                 self.budget_table.setItem(i, 3, QTableWidgetItem(fmt_amount(remaining)))
@@ -1647,6 +1710,12 @@ class MainWindow(QMainWindow):
                     self.budget_table.item(i, 2).setForeground(QColor(tk["negative"]))
             progress = BarCell(percent, bar_color)
             self.budget_table.setCellWidget(i, 4, progress)
+
+    def _on_budget_carry_toggled(self, checked):
+        self.store.set_budget_carryover(checked)
+        self._refresh_budgets_tab()
+        self._refresh_dashboard()
+        self._refresh_budget_year()
 
     def _on_set_budget(self):
         row = self.budget_table.currentRow()
@@ -1925,6 +1994,37 @@ class MainWindow(QMainWindow):
         self.cashflow_label.setWordWrap(True)
         cf_layout.addWidget(self.cashflow_label)
 
+        # -- Abschnitt: Kommende Buchungen --
+        up_group = QGroupBox(tr('Kommende Buchungen'))
+        layout.addWidget(up_group)
+        up_layout = QVBoxLayout(up_group)
+        up_controls = QHBoxLayout()
+        up_layout.addLayout(up_controls)
+        up_controls.addWidget(QLabel(tr('Zeitraum:')))
+        self.upcoming_days_combo = QComboBox()
+        for n in (14, 30, 60, 90):
+            self.upcoming_days_combo.addItem(tr('{0} Tage').format(n), n)
+        self.upcoming_days_combo.setCurrentIndex(1)
+        self.upcoming_days_combo.currentIndexChanged.connect(self._refresh_upcoming)
+        up_controls.addWidget(self.upcoming_days_combo)
+        up_controls.addWidget(make_help_button(
+            tr('Listet alle schon eingetragenen Buchungen des Girokontos (auch aus wiederkehrenden Vorlagen) der nächsten Tage mit dem Kontostand danach. So siehst du Engpässe vor dem Zahltag. Nicht dabei: Alltagsausgaben, die noch nicht eingetragen sind, und Umbuchungen. Sparbeiträge sind mit 💰 gekennzeichnet, wiederkehrende Buchungen mit 🔁.')))
+        up_controls.addStretch()
+        self.upcoming_label = QLabel()
+        self.upcoming_label.setWordWrap(True)
+        up_layout.addWidget(self.upcoming_label)
+        self.upcoming_table = QTableWidget(0, 5)
+        self.upcoming_table.setHorizontalHeaderLabels(
+            [tr('Datum'), tr('Beschreibung'), tr('Kategorie'), tr('Betrag'), tr('Kontostand danach')])
+        self.upcoming_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.upcoming_table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.upcoming_table.verticalHeader().setVisible(False)
+        header = self.upcoming_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        self.upcoming_table.setMinimumHeight(220)
+        up_layout.addWidget(self.upcoming_table)
+
         # -- Abschnitt A: Notgroschen --
         ng_group = QGroupBox(tr('Notgroschen einrichten (3–6 Monate Fixkosten)'))
         layout.addWidget(ng_group)
@@ -2091,6 +2191,7 @@ class MainWindow(QMainWindow):
                 text = "\n".join(lines)
             self.current_balance_label.setText(text)
         self._refresh_cashflow()
+        self._refresh_upcoming()
 
     def _on_payday_changed(self, *_args):
         self.store.set_payday(self.payday_spin.value())
@@ -2110,6 +2211,49 @@ class MainWindow(QMainWindow):
         self._refresh_stats()
         self._refresh_budgets_tab()
         self._refresh_report_months()
+
+    def _refresh_upcoming(self, *_args):
+        if not hasattr(self, "upcoming_table"):
+            return
+        t = theme.current()
+        up = self.store.upcoming_bookings(self.upcoming_days_combo.currentData())
+        table = self.upcoming_table
+        table.setRowCount(0)
+        if up is None:
+            self.upcoming_label.setText(
+                tr('Erst oben einen Kontostand hinterlegen – dann erscheint hier die Vorschau.'))
+            return
+        low = up["lowest"]
+        low_day = datetime.date.fromisoformat(low["date"])
+        lines = [tr('Heute {0} → in {1} Tagen {2}.').format(
+            fmt_amount(up["start_balance"]), up["days"], fmt_amount(up["end_balance"]))]
+        if up["first_negative"]:
+            fn = datetime.date.fromisoformat(up["first_negative"]["date"])
+            lines.append(tr('Achtung: Ab dem {0} liegt das Konto voraussichtlich im Minus (tiefster Stand {1} am {2}).').format(
+                f"{fn.day:02d}.{fn.month:02d}.", fmt_amount(low["balance"]), f"{low_day.day:02d}.{low_day.month:02d}."))
+        else:
+            lines.append(tr('Tiefster erwarteter Stand: {0} (am {1}).').format(
+                fmt_amount(low["balance"]), f"{low_day.day:02d}.{low_day.month:02d}."))
+        if not up["items"]:
+            lines.append(tr('Keine eingetragenen Buchungen in diesem Zeitraum.'))
+        self.upcoming_label.setText("\n".join(lines))
+        self.upcoming_label.setStyleSheet(f"color: {t['negative']};" if up["first_negative"] else "")
+        table.setRowCount(len(up["items"]))
+        for row, it in enumerate(up["items"]):
+            day = datetime.date.fromisoformat(it["date"])
+            marks = ("🔁 " if it["recurring"] else "") + ("💰 " if it["savings"] else "")
+            cells = [f"{day.day:02d}.{day.month:02d}.{day.year}", marks + it["description"],
+                     f"{it['icon']} {it['category_name']}", fmt_amount(it["amount"]),
+                     fmt_amount(it["balance"])]
+            for col, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                if col >= 3:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if col == 4 and it["balance"] < 0:
+                    item.setForeground(QColor(t["negative"]))
+                if it["savings"] and col != 4:
+                    item.setForeground(QColor(t["muted"]))
+                table.setItem(row, col, item)
 
     def _refresh_cashflow(self, *_args):
         if not hasattr(self, "cashflow_chart"):
@@ -2470,6 +2614,31 @@ class MainWindow(QMainWindow):
         self._update_tax_hint()
         tax_grid.addWidget(self.etf_tax_hint, 6, 0, 1, 3)
 
+        # -- Freibetrag-Tracker --
+        fb_group = QGroupBox(tr('Freibetrag (Sparerpauschbetrag) im Jahr'))
+        layout.addWidget(fb_group)
+        fb_layout = QVBoxLayout(fb_group)
+        self.freibetrag_label = QLabel()
+        self.freibetrag_label.setWordWrap(True)
+        fb_layout.addWidget(self.freibetrag_label)
+        self.freibetrag_bar = QProgressBar()
+        self.freibetrag_bar.setRange(0, 100)
+        self.freibetrag_bar.setTextVisible(False)
+        self.freibetrag_bar.setFixedHeight(10)
+        fb_layout.addWidget(self.freibetrag_bar)
+        fb_btns = QHBoxLayout()
+        fb_layout.addLayout(fb_btns)
+        fb_manage = QPushButton(tr('Freibetrag verwalten…'))
+        fb_manage.clicked.connect(self._on_manage_freibetrag)
+        fb_btns.addWidget(fb_manage)
+        fb_apply = QPushButton(tr('Restfreibetrag in Rechner übernehmen'))
+        fb_apply.setToolTip(tr('Setzt den Sparerpauschbetrag oben auf den noch freien Betrag dieses Jahres'))
+        fb_apply.clicked.connect(self._on_apply_freibetrag)
+        fb_btns.addWidget(fb_apply)
+        fb_btns.addWidget(make_help_button(
+            tr('Hier führst du Buch über deine Freistellungsaufträge je Depot/Bank. Der verbrauchte Betrag stammt aus der Steuerbescheinigung oder dem Online-Banking der Bank und wird von Hand gepflegt – Plutos kennt deine Depots nicht. Gedankenstütze, keine Steuerberatung.')))
+        fb_btns.addStretch()
+
         calc_btn = QPushButton(tr('Berechnen & Speichern').replace("&", "&&"))
         calc_btn.clicked.connect(self._on_calculate_etf)
         layout.addWidget(calc_btn)
@@ -2495,6 +2664,7 @@ class MainWindow(QMainWindow):
         self.etf_inflation_spin.setValue(2.0)
         self.etf_inflation_spin.setSuffix(tr(' % p.a.'))
         self.etf_inflation_spin.valueChanged.connect(self._refresh_etf_scenarios)
+        self.etf_inflation_spin.valueChanged.connect(self._render_etf_results)
         scen_box.addWidget(self.etf_inflation_spin)
         scen_box.addWidget(make_help_button(
             tr('Zeigt, wie stark das Ergebnis streuen kann, wenn die Rendite besser oder schlechter ausfällt als angenommen. „Kaufkraftbereinigt“ zieht die Inflation ab und gibt den Endwert nach Steuern in heutiger Kaufkraft an. Das sind Rechenbeispiele, keine Prognose und keine Anlageempfehlung.')))
@@ -2529,6 +2699,11 @@ class MainWindow(QMainWindow):
         self.etf_mc_label.setWordWrap(True)
         layout.addWidget(self.etf_mc_label)
 
+        self.etf_real_check = QCheckBox(tr('Werte in heutiger Kaufkraft anzeigen'))
+        self.etf_real_check.setToolTip(tr('Zieht die oben eingestellte Inflation von „Wert“ und „Gewinn“ ab. „Eingezahlt“ bleibt nominal.'))
+        self.etf_real_check.toggled.connect(self._render_etf_results)
+        layout.addWidget(self.etf_real_check)
+        self._etf_last_results = []
         self.etf_result_table = QTableWidget(0, 5)
         self.etf_result_table.setHorizontalHeaderLabels(
             [tr('Jahr'), tr('Sparrate'), tr('Eingezahlt'), tr('Wert'), tr('Gewinn')])
@@ -2549,13 +2724,57 @@ class MainWindow(QMainWindow):
         self.etf_compare_widget = EtfComparisonWidget()
         layout.addWidget(self.etf_compare_widget)
 
+        # -- Pläne vergleichen (Rechenbeispiel) --
+        cmp_group = QGroupBox(tr('Pläne vergleichen'))
+        layout.addWidget(cmp_group)
+        cmp_layout = QVBoxLayout(cmp_group)
+        cmp_head = QHBoxLayout()
+        cmp_layout.addLayout(cmp_head)
+        cmp_head.addWidget(QLabel(tr('Inflation:')))
+        self.etf_cmp_inflation_spin = QDoubleSpinBox()
+        self.etf_cmp_inflation_spin.setRange(0, 15)
+        self.etf_cmp_inflation_spin.setDecimals(1)
+        self.etf_cmp_inflation_spin.setValue(2.0)
+        self.etf_cmp_inflation_spin.setSuffix(tr(' % p.a.'))
+        self.etf_cmp_inflation_spin.valueChanged.connect(self._refresh_etf_plan_compare)
+        cmp_head.addWidget(self.etf_cmp_inflation_spin)
+        self.etf_cmp_real_check = QCheckBox(tr('in heutiger Kaufkraft'))
+        self.etf_cmp_real_check.toggled.connect(self._refresh_etf_plan_compare)
+        cmp_head.addWidget(self.etf_cmp_real_check)
+        cmp_head.addWidget(make_help_button(
+            tr('Wähle mindestens zwei gespeicherte Sparpläne, um Rate, Laufzeit und Ergebnis nebeneinander zu sehen. Die Steuer (nach Steuern) wird mit den Werten aus dem Steuer-Abschnitt oben vereinfacht am Laufzeitende angesetzt. Das sind Rechenbeispiele, keine Prognose und keine Anlageempfehlung.')))
+        cmp_head.addStretch()
+        self.etf_cmp_checks_box = QHBoxLayout()
+        cmp_layout.addLayout(self.etf_cmp_checks_box)
+        self._etf_cmp_checks = []
+        self.etf_cmp_table = QTableWidget(0, 8)
+        self.etf_cmp_table.setHorizontalHeaderLabels(
+            [tr('Plan'), tr('Laufzeit'), tr('Sparrate'), tr('Rendite p.a.'), tr('Eingezahlt'),
+             tr('Endwert vor Steuern'), tr('Endwert nach Steuern'), tr('nach Steuern, heutige Kaufkraft')])
+        self.etf_cmp_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.etf_cmp_table.verticalHeader().setVisible(False)
+        self.etf_cmp_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.etf_cmp_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.etf_cmp_table.setMaximumHeight(170)
+        cmp_layout.addWidget(self.etf_cmp_table)
+        self.etf_cmp_chart = BandChartWidget()
+        cmp_layout.addWidget(self.etf_cmp_chart)
+        self.etf_cmp_hint = QLabel()
+        self.etf_cmp_hint.setWordWrap(True)
+        self.etf_cmp_hint.setObjectName("kpiSub")
+        cmp_layout.addWidget(self.etf_cmp_hint)
+
         self._refresh_etf_plan_selector()
         self._refresh_etf_comparison()
+        self._refresh_freibetrag()
         for spin in (self.etf_amount_spin, self.etf_return_spin, self.etf_years_spin,
                      self.etf_increase_spin, self.etf_cap_spin, self.etf_basiszins_spin,
                      self.etf_teilfreistellung_spin, self.etf_kest_spin, self.etf_soli_spin,
                      self.etf_pauschbetrag_spin):
             spin.valueChanged.connect(self._refresh_etf_scenarios)
+        for spin in (self.etf_teilfreistellung_spin, self.etf_kest_spin, self.etf_soli_spin,
+                     self.etf_pauschbetrag_spin):
+            spin.valueChanged.connect(self._refresh_etf_plan_compare)
         self._refresh_etf_scenarios()
         return outer
 
@@ -2675,12 +2894,8 @@ class MainWindow(QMainWindow):
             )
             vorab_note = ""
 
-        self.etf_result_table.setRowCount(len(results))
-        for row, r in enumerate(results):
-            values = [str(r["year"]), fmt_amount(r["monthly_rate_amount"]),
-                      fmt_amount(r["invested"]), fmt_amount(r["value"]), fmt_amount(r["gain"])]
-            for col, value in enumerate(values):
-                self.etf_result_table.setItem(row, col, QTableWidgetItem(value))
+        self._etf_last_results = results
+        self._render_etf_results()
 
         value_after_tax = tax.get("value_after_tax")
         final_tax_amount = tax.get("final_tax", tax.get("tax"))
@@ -2696,6 +2911,54 @@ class MainWindow(QMainWindow):
         )
         self._refresh_etf_plan_selector()
         self._refresh_etf_comparison()
+
+    def _render_etf_results(self, *_args):
+        results = self._etf_last_results
+        real = self.etf_real_check.isChecked()
+        infl = self.etf_inflation_spin.value()
+        self.etf_result_table.setHorizontalHeaderLabels(
+            [tr('Jahr'), tr('Sparrate'), tr('Eingezahlt'),
+             tr('Wert (heutige Kaufkraft)') if real else tr('Wert'),
+             tr('Gewinn (heutige Kaufkraft)') if real else tr('Gewinn')])
+        self.etf_result_table.setRowCount(len(results))
+        for row, r in enumerate(results):
+            value = FinanceStore.real_value(r["value"], r["year"], infl) if real else r["value"]
+            gain = value - r["invested"] if real else r["gain"]
+            values = [str(r["year"]), fmt_amount(r["monthly_rate_amount"]),
+                      fmt_amount(r["invested"]), fmt_amount(value), fmt_amount(gain)]
+            for col, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                if col:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.etf_result_table.setItem(row, col, item)
+
+    def _refresh_freibetrag(self):
+        if not hasattr(self, "freibetrag_label"):
+            return
+        f = self.store.get_freibetrag()
+        if not f["configured"] or not f["depots"]:
+            self.freibetrag_label.setText(tr('Noch kein Freibetrag für {0} eingetragen. Über „Freibetrag verwalten…“ legst du Freistellungsaufträge und den schon verbrauchten Betrag an.').format(f["year"]))
+            self.freibetrag_bar.setValue(0)
+            return
+        pct = int(round(f["total_used"] / f["total_allowance"] * 100)) if f["total_allowance"] else 0
+        parts = [f"{d['name']}: {fmt_amount(min(d['used'], d['allowance']))} / {fmt_amount(d['allowance'])}"
+                 for d in f["depots"]]
+        self.freibetrag_label.setText(tr('{0}: Freibetrag gesamt {1}, verbraucht {2}, noch frei {3}.').format(
+            f["year"], fmt_amount(f["total_allowance"]), fmt_amount(f["total_used"]), fmt_amount(f["remaining"]))
+            + "\n" + " · ".join(parts))
+        self.freibetrag_bar.setValue(max(0, min(100, pct)))
+
+    def _on_manage_freibetrag(self):
+        dialog = FreibetragDialog(self, self.store)
+        if dialog.exec() == QDialog.Accepted:
+            self._refresh_freibetrag()
+
+    def _on_apply_freibetrag(self):
+        f = self.store.get_freibetrag()
+        if not f["configured"]:
+            QMessageBox.information(self, tr('Freibetrag'), tr('Bitte zuerst über „Freibetrag verwalten…“ einen Freibetrag eintragen.'))
+            return
+        self.etf_pauschbetrag_spin.setValue(float(max(0, min(5000, int(f["remaining"])))))  # abgerundet (Feld ohne Nachkommastellen)
 
     def _refresh_etf_plan_selector(self):
         self.etf_saved_plans_combo.clear()
@@ -2735,6 +2998,64 @@ class MainWindow(QMainWindow):
             })
         if hasattr(self, "etf_compare_widget"):
             self.etf_compare_widget.set_data(plans_data)
+        self._rebuild_etf_cmp_checks()
+
+    def _rebuild_etf_cmp_checks(self):
+        if not hasattr(self, "etf_cmp_table"):
+            return
+        keep = {pid for pid, box in self._etf_cmp_checks if box.isChecked()}
+        for _pid, box in self._etf_cmp_checks:
+            self.etf_cmp_checks_box.removeWidget(box)
+            box.deleteLater()
+        self._etf_cmp_checks = []
+        for plan in reversed(self.store.list_etf_plans()):   # älteste zuerst
+            box = QCheckBox(plan["name"])
+            box.setChecked(plan["id"] in keep)
+            box.toggled.connect(self._refresh_etf_plan_compare)
+            self.etf_cmp_checks_box.addWidget(box)
+            self._etf_cmp_checks.append((plan["id"], box))
+        self.etf_cmp_checks_box.addStretch()
+        self._refresh_etf_plan_compare()
+
+    def _refresh_etf_plan_compare(self, *_args):
+        if not hasattr(self, "etf_cmp_table"):
+            return
+        ids = [pid for pid, box in self._etf_cmp_checks if box.isChecked()]
+        if len(ids) < 2:
+            self.etf_cmp_table.setRowCount(0)
+            self.etf_cmp_chart.set_data(
+                [], [], empty_text=tr('Mindestens zwei gespeicherte Pläne ankreuzen, um sie zu vergleichen.'))
+            self.etf_cmp_hint.setText(
+                tr('Noch keine zwei Pläne gespeichert – „Berechnen & Speichern“ legt einen Plan an.')
+                if len(self._etf_cmp_checks) < 2 else "")
+            return
+        real = self.etf_cmp_real_check.isChecked()
+        res = self.store.compare_etf_plans(
+            ids, inflation_percent=self.etf_cmp_inflation_spin.value(),
+            teilfreistellung_percent=self.etf_teilfreistellung_spin.value(),
+            kapitalertragsteuer_percent=self.etf_kest_spin.value(),
+            soli_percent=self.etf_soli_spin.value(),
+            sparerpauschbetrag=self.etf_pauschbetrag_spin.value())
+        self.etf_cmp_table.setRowCount(len(res))
+        for row, r in enumerate(res):
+            cells = [r["name"], tr('{0} Jahre').format(r["years"]), fmt_amount(r["monthly"]),
+                     f"{r['annual_return']:.2f} %", fmt_amount(r["invested"]), fmt_amount(r["value"]),
+                     fmt_amount(r["value_after_tax"]), fmt_amount(r["real_value_after_tax"])]
+            for col, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                if col:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.etf_cmp_table.setItem(row, col, item)
+        longest = max(r["years"] for r in res)
+        series = [{"name": r["name"], "color": color_for_index(i), "start": 0,
+                   "values": [(p["real_value"] if real else p["value"]) for p in r["series"]]}
+                  for i, r in enumerate(res)]
+        self.etf_cmp_chart.set_data([tr('J{0}').format(y) for y in range(1, longest + 1)], series)
+        self.etf_cmp_hint.setText(
+            tr('Diagramm: Wert vor Steuern in heutiger Kaufkraft (Inflation {0} % p.a.). Rechenbeispiel, keine Empfehlung.').format(
+                f"{self.etf_cmp_inflation_spin.value():.1f}".replace(".", ","))
+            if real else
+            tr('Diagramm: Wert vor Steuern, nominal. Rechenbeispiel, keine Empfehlung.'))
 
     # =====================================================================
     # Tab 6: Auswertungen (Kreisdiagramm, Trend, Sankey)
@@ -2756,6 +3077,7 @@ class MainWindow(QMainWindow):
         self.stats_view_combo.addItem(tr('Budgets im Jahr'), "budgetjahr")
         self.stats_view_combo.addItem(tr('Tags'), "tags")
         self.stats_view_combo.addItem(tr('Jahresabschluss'), "jahresabschluss")
+        self.stats_view_combo.addItem(tr('Vermögen'), "vermoegen")
         self.stats_view_combo.currentIndexChanged.connect(self._on_stats_view_changed)
         switcher_box.addWidget(self.stats_view_combo)
         switcher_box.addStretch()
@@ -2771,6 +3093,7 @@ class MainWindow(QMainWindow):
         self.stats_stack.addWidget(self._build_budget_year_section())
         self.stats_stack.addWidget(self._build_tags_section())
         self.stats_stack.addWidget(self._build_year_summary_section())
+        self.stats_stack.addWidget(self._build_wealth_section())
 
         self._refresh_stats()
         return root
@@ -2813,7 +3136,11 @@ class MainWindow(QMainWindow):
         nav.addWidget(self.trend_months_spin)
         nav.addWidget(QLabel(tr('Monate (bezogen auf den gewählten Monat)')))
         nav.addStretch()
-        legend = QLabel(tr('🟩 Einnahmen   🟥 Ausgaben'))
+        self.trend_prev_check = QCheckBox(tr('Vorjahr zeigen'))
+        self.trend_prev_check.setToolTip(tr('Zeigt je Monat einen Strich in Höhe des gleichen Monats im Vorjahr.'))
+        self.trend_prev_check.toggled.connect(lambda _c: self._refresh_stats())
+        nav.addWidget(self.trend_prev_check)
+        legend = QLabel(tr('🟩 Einnahmen   🟥 Ausgaben   ▬ Vorjahr'))
         nav.addWidget(legend)
 
         self.trend_widget = TrendChartWidget()
@@ -3238,8 +3565,11 @@ class MainWindow(QMainWindow):
                     for i, r in enumerate(expense_rows)]
         self.pie_widget.set_data(pie_data)
 
-        trend_data = self.store.monthly_trend(self.trend_months, end_month=month_str)
-        self.trend_widget.set_data(trend_data)
+        if self.trend_prev_check.isChecked():
+            trend_data = self.store.monthly_trend_prev_year(self.trend_months, end_month=month_str)
+        else:
+            trend_data = self.store.monthly_trend(self.trend_months, end_month=month_str)
+        self.trend_widget.set_data(trend_data, show_previous=self.trend_prev_check.isChecked())
 
         income_rows = self.store.income_by_category(month_str)
         left_nodes = [(r["category_name"], r["icon"], r["total"], color_for_index(i))
@@ -3262,6 +3592,72 @@ class MainWindow(QMainWindow):
         self._refresh_budget_year()
         self._refresh_tags()
         self._refresh_year_summary_view()
+        self._refresh_wealth()
+
+    def _build_wealth_section(self):
+        section = QWidget()
+        layout = QVBoxLayout(section)
+        nav = QHBoxLayout()
+        layout.addLayout(nav)
+        nav.addWidget(QLabel(tr('Gesamtvermögen – Zeitraum:')))
+        self.wealth_months_combo = QComboBox()
+        for n in (6, 12, 24):
+            self.wealth_months_combo.addItem(tr('{0} Monate').format(n), n)
+        self.wealth_months_combo.setCurrentIndex(1)
+        self.wealth_months_combo.currentIndexChanged.connect(self._refresh_wealth)
+        nav.addWidget(self.wealth_months_combo)
+        self.wealth_forecast_check = QCheckBox(tr('Hochrechnung'))
+        self.wealth_forecast_check.toggled.connect(self._refresh_wealth)
+        nav.addWidget(self.wealth_forecast_check)
+        nav.addWidget(make_help_button(
+            tr('Zeigt das Gesamtvermögen (alle Konten inklusive Notgroschen-Unterkonto) jeweils zum Monatsende. Monate vor dem Stichtag des Startguthabens fehlen. Die gestrichelte Hochrechnung schreibt nur die schon eingetragenen künftigen Buchungen plus den Durchschnitt der letzten Monate fort – sie ist keine Prognose und keine Anlageempfehlung.')))
+        nav.addStretch()
+        self.wealth_chart = BandChartWidget()
+        layout.addWidget(self.wealth_chart)
+        self.wealth_label = QLabel()
+        self.wealth_label.setWordWrap(True)
+        layout.addWidget(self.wealth_label)
+        return section
+
+    def _refresh_wealth(self, *_args):
+        if not hasattr(self, "wealth_chart"):
+            return
+        forecast_on = self.wealth_forecast_check.isChecked()
+        h = self.store.wealth_history(self.wealth_months_combo.currentData(),
+                                      forecast_months=6 if forecast_on else 0)
+        if h is None or not h["points"]:
+            self.wealth_chart.set_data(
+                [], [], empty_text=tr('Erst in der Finanzplanung einen Kontostand hinterlegen – dann erscheint hier der Verlauf.'))
+            self.wealth_label.setText("")
+            return
+        names = months_short()
+
+        def label(month):
+            return f"{names[int(month[5:7]) - 1]} {month[2:4]}"
+
+        points = h["points"]
+        labels = [label(p["month"]) for p in points]
+        actual = [p["total"] for p in points]
+        series = [{"name": tr('Gesamtvermögen'), "color": QColor(51, 120, 191), "values": actual}]
+        if forecast_on and h["forecast"]:
+            fc = [f for f in h["forecast"] if f["month"] > points[-1]["month"]]
+            labels += [label(f["month"]) for f in fc]
+            # Hochrechnung beginnt am letzten echten Punkt, damit die Linie anschließt
+            series = [{"name": tr('Gesamtvermögen'), "color": QColor(51, 120, 191), "values": actual,
+                       "start": 0},
+                      {"name": tr('Hochrechnung'), "color": QColor(230, 158, 0), "dashed": True,
+                       "values": [actual[-1]] + [f["total"] for f in fc], "start": len(actual) - 1}]
+        self.wealth_chart.set_data(labels, series, zero_line=True)
+        first, last = points[0], points[-1]
+        sign = "+" if h["change"] >= 0 else ""
+        lines = [tr('Gesamtvermögen heute {0}; Veränderung seit {1}: {2}{3}.').format(
+            fmt_amount(last["total"]), label(first["month"]), sign, fmt_amount(h["change"]))]
+        if forecast_on and h["forecast"]:
+            lines.append(tr('Hochrechnung: Ende {0} etwa {1}. Das ist nur eine Fortschreibung deiner eingetragenen und durchschnittlichen Buchungen, keine Prognose.').format(
+                label(h["forecast"][-1]["month"]), fmt_amount(h["forecast"][-1]["total"])))
+        if last["pocket"]:
+            lines.append(tr('Davon im Notgroschen-Unterkonto: {0}').format(fmt_amount(last["pocket"])))
+        self.wealth_label.setText("\n".join(lines))
 
     # =====================================================================
     # Tab: Suche (alle Buchungen filtern)
@@ -3332,6 +3728,27 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.search_future)
         row2.addStretch()
 
+        row3 = QHBoxLayout()
+        layout.addLayout(row3)
+        row3.addWidget(QLabel(tr('Gespeicherte Suchen:')))
+        self.saved_search_combo = QComboBox()
+        self.saved_search_combo.setMinimumWidth(200)
+        self.saved_search_combo.activated.connect(self._on_saved_search_chosen)
+        row3.addWidget(self.saved_search_combo)
+        save_search_btn = QPushButton(tr('Suche speichern…'))
+        save_search_btn.setToolTip(tr('Speichert alle aktuellen Filter unter einem Namen'))
+        save_search_btn.clicked.connect(self._on_save_search)
+        row3.addWidget(save_search_btn)
+        delete_search_btn = QPushButton(tr('Löschen'))
+        delete_search_btn.setToolTip(tr('Löscht die ausgewählte gespeicherte Suche'))
+        delete_search_btn.clicked.connect(self._on_delete_saved_search)
+        row3.addWidget(delete_search_btn)
+        row3.addSpacing(16)
+        dup_btn = QPushButton(tr('Doppelte Buchungen suchen…'))
+        dup_btn.clicked.connect(self._on_find_duplicates)
+        row3.addWidget(dup_btn)
+        row3.addStretch()
+
         self.search_table = QTableWidget(0, 5)
         self.search_table.setHorizontalHeaderLabels(
             [tr('Datum'), tr('Kategorie'), tr('Art'), tr('Betrag'), tr('Beschreibung')])
@@ -3349,8 +3766,81 @@ class MainWindow(QMainWindow):
         layout.addWidget(hint)
 
         self._reload_search_categories()
+        self._reload_saved_searches()
         self._run_search()
         return root
+
+    def _reload_saved_searches(self, select=None):
+        self.saved_search_combo.blockSignals(True)
+        self.saved_search_combo.clear()
+        self.saved_search_combo.addItem(tr('– auswählen –'), None)
+        for item in self.store.list_saved_searches():
+            self.saved_search_combo.addItem(item["name"], item["name"])
+        idx = self.saved_search_combo.findData(select) if select else 0
+        self.saved_search_combo.setCurrentIndex(max(idx, 0))
+        self.saved_search_combo.blockSignals(False)
+
+    def _current_search_filters(self):
+        key = self.search_period.currentData()
+        return {"text": self.search_text.text(), "kind": self.search_kind.currentData(),
+                "category_id": self.search_category.currentData(), "period": key,
+                "date_from": self.search_from.date().toString("yyyy-MM-dd"),
+                "date_to": self.search_to.date().toString("yyyy-MM-dd"),
+                "min_amount": self.search_min.value(), "max_amount": self.search_max.value(),
+                "include_future": self.search_future.isChecked()}
+
+    def _apply_search_filters(self, f):
+        widgets = (self.search_text, self.search_kind, self.search_category, self.search_period,
+                   self.search_from, self.search_to, self.search_min, self.search_max, self.search_future)
+        for w in widgets:
+            w.blockSignals(True)
+        self.search_text.setText(f.get("text", ""))
+        for combo, key in ((self.search_kind, "kind"), (self.search_category, "category_id")):
+            idx = combo.findData(f.get(key))
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+        idx = self.search_period.findData(f.get("period", "alle"))
+        self.search_period.setCurrentIndex(idx if idx >= 0 else 0)
+        for edit, key in ((self.search_from, "date_from"), (self.search_to, "date_to")):
+            d = QDate.fromString(f.get(key, ""), "yyyy-MM-dd")
+            if d.isValid():
+                edit.setDate(d)
+        self.search_min.setValue(float(f.get("min_amount") or 0))
+        self.search_max.setValue(float(f.get("max_amount") or 0))
+        self.search_future.setChecked(bool(f.get("include_future", f.get("future"))))
+        for w in widgets:
+            w.blockSignals(False)
+        self._on_search_period_changed()   # setzt relative Zeiträume neu und startet die Suche
+
+    def _on_saved_search_chosen(self, index):
+        name = self.saved_search_combo.itemData(index)
+        if not name:
+            return
+        for item in self.store.list_saved_searches():
+            if item["name"] == name:
+                self._apply_search_filters(item["filters"])
+                return
+
+    def _on_save_search(self):
+        name, ok = QInputDialog.getText(self, tr('Suche speichern'), tr('Name der Suche:'))
+        if not ok or not name.strip():
+            return
+        self.store.save_search(name.strip(), self._current_search_filters())
+        self._reload_saved_searches(select=name.strip())
+
+    def _on_delete_saved_search(self):
+        name = self.saved_search_combo.currentData()
+        if not name:
+            QMessageBox.information(self, tr('Suche löschen'), tr('Bitte zuerst eine gespeicherte Suche auswählen.'))
+            return
+        self.store.delete_saved_search(name)
+        self._reload_saved_searches()
+
+    def _on_find_duplicates(self):
+        dialog = DuplicatesDialog(self, self.store)
+        dialog.exec()
+        if dialog.changed:
+            self._after_transactions_changed()
+            self._refresh_stats()
 
     def _reload_search_categories(self):
         current = self.search_category.currentData()
@@ -3630,8 +4120,9 @@ class MainWindow(QMainWindow):
             row.addWidget(btn)
         row.addStretch()
         lay.addLayout(row)
-        text(lay, tr('Automatische Sicherung: Beim ersten Start eines Tages legt Plutos eine Kopie der Datenbank in {0} an (die letzten {1} bleiben erhalten).').format(self.store.backup_dir, self.store.BACKUP_KEEP))
+        text(lay, tr('Automatische Sicherung: Beim ersten Start eines Tages legt Plutos eine Kopie der Datenbank in {0} an (die letzten {1} bleiben erhalten).').format(self.store.backup_dir, self.store.get_backup_keep()))
         button(lay, tr('Datenbank jetzt sichern'), self._on_backup_now)
+        button(lay, tr('Sicherungen verwalten…'), self._on_manage_backups)
 
         lay = section(tr('Synchronisation & Inbox'))
         text(lay, tr('Mit einem Sync-Ordner (z. B. per Syncthing) kannst du Plutos auf mehreren Geräten nutzen: Beim Beenden legt Plutos einen Snapshot der Datenbank dort ab; beim Start wird ein neuerer Stand eines anderen Geräts zum Laden angeboten. Wichtig: Es gewinnt immer ein ganzer Stand – bitte nicht auf zwei Geräten gleichzeitig arbeiten.'))
@@ -3830,6 +4321,29 @@ class MainWindow(QMainWindow):
         if path:
             self.store.export_backup_json(path)
             self.export_status_label.setText(tr('Backup exportiert nach: {0}').format(path))
+
+    def _on_manage_backups(self):
+        dialog = BackupsDialog(self, self.store)
+        dialog.exec()
+        if dialog.restored:
+            self._reload_after_restore()
+
+    def _reload_after_restore(self):
+        """Nach dem Zurückspielen einer Sicherung alle Ansichten neu laden."""
+        self.store.ensure_horizon(self._selected_calendar_month())
+        self._after_transactions_changed()
+        self._reload_search_categories()
+        self._reload_saved_searches()
+        self._refresh_goals_tab()
+        self._refresh_stats()
+        self._refresh_dashboard()
+        self._refresh_current_balance_display()
+        self._refresh_etf_plan_selector()
+        self._refresh_etf_comparison()
+        self.budget_carry_check.blockSignals(True)
+        self.budget_carry_check.setChecked(self.store.get_budget_carryover())
+        self.budget_carry_check.blockSignals(False)
+        self.export_status_label.setText(tr('Sicherung wiederhergestellt.'))
 
     def _on_import_json(self):
         response = QMessageBox.warning(

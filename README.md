@@ -97,6 +97,18 @@ Datenbank-Logik teilen:
   Zielbetrag und Datum lassen sich über „Bearbeiten“ ändern oder entfernen
 - **Notgroschen-Reichweite**: Die Übersicht zeigt, für wie viele Monate Fixkosten der Notgroschen
   reicht (in der Finanzplanung zusätzlich bezogen auf deine durchschnittlichen Gesamtausgaben)
+- **Vermögensverlauf** (Auswertungen): Gesamtvermögen aller Konten zum Monatsende, optional mit Hochrechnung
+  (reine Fortschreibung, keine Prognose). Im Trend lässt sich das Vorjahr als Marker einblenden.
+- **Auffällige Ausgaben**: Die Übersicht zeigt Kategorien, die deutlich über dem Schnitt der Vorzeiträume liegen.
+- **Kommende Buchungen** (Finanzplanung): Alle schon eingetragenen Buchungen der nächsten 14–90 Tage mit
+  Kontostand danach; Übersicht warnt, wenn das Konto ins Minus rutschen könnte.
+- **Budget-Übertrag** (optional, standardmäßig aus): Nicht ausgegebenes Budget wandert in den nächsten Zeitraum.
+- **Gespeicherte Suchen** und **Duplikat-Suche**; Kategorie-Regeln lassen sich auf vorhandene Buchungen in
+  „Sonstige …“-Kategorien anwenden.
+- **Sicherungen verwalten**: Liste der automatischen Sicherungen, einstellbare Aufbewahrung, Wiederherstellung
+  (vorher entsteht eine Sicherung des aktuellen Stands).
+- **ETF**: Gespeicherte Pläne nebeneinander vergleichen, Werte in heutiger Kaufkraft, Freibetrag-Tracker je Jahr
+  (Rechenbeispiele, keine Anlageempfehlung).
 - **CSV-Import vom Bankkonto**: Zeichensatz, Trennzeichen und Kopfzeile (auch mit Vorspann) werden
   erkannt, Beträge dürfen auf „Soll“/„Haben“ verteilt sein. Ein Dialog zeigt eine Vorschau und lässt
   die Spalten zuordnen; die Zuordnung wird für Dateien mit gleichen Überschriften gemerkt.

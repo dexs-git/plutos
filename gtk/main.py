@@ -177,7 +177,12 @@ def _draw_band_chart(widget, cr, labels, series, band=None, zero_line=False, emp
     plot_w = max(10, width - left - right)
     plot_h = max(10, height - top - bottom)
 
-    values = [v for s in series for v in s["values"]]
+    values = [v for s in series for v in s["values"] if v is not None]
+    if not values:
+        cr.set_source_rgba(*fg, 0.7)
+        cr.move_to(20, height / 2)
+        cr.show_text(empty_text)
+        return False
     if band:
         values += list(band["low"]) + list(band["high"])
     lo, hi = min(values), max(values)
@@ -240,9 +245,14 @@ def _draw_band_chart(widget, cr, labels, series, band=None, zero_line=False, emp
             cr.arc(px(0), py(s["values"][0]), 3, 0, 2 * math.pi)
             cr.fill()
             continue
+        pen_down = False
         for i, v in enumerate(s["values"]):
-            if i == 0:
+            if v is None:  # Lücke: Linie beginnt später neu
+                pen_down = False
+                continue
+            if not pen_down:
                 cr.move_to(px(i), py(v))
+                pen_down = True
             else:
                 cr.line_to(px(i), py(v))
         cr.stroke()
@@ -879,6 +889,30 @@ class MainWindow(Gtk.Window):
         summary = self.store.pending_month_summary()
         if summary:
             extras.append(self._month_summary_card(summary))
+        try:  # Hinweise aus den Auswertungen dürfen die Übersicht nie verhindern
+            upcoming = self.store.upcoming_bookings(30)
+            if upcoming and upcoming["first_negative"]:
+                neg = datetime.date.fromisoformat(upcoming["first_negative"]["date"])
+                extras.append(self._notice_card(tr('Kontostand im Blick'), [
+                    tr('Kontostand könnte am {0}.{1}. unter 0 fallen (voraussichtlich {2}). Grundlage sind die schon eingetragenen Buchungen der nächsten 30 Tage.').format(
+                        f"{neg.day:02d}", f"{neg.month:02d}", fmt_amount(upcoming["first_negative"]["balance"]))],
+                    [(tr('Kommende Buchungen'), lambda: self._go_to("planning"))]))
+            anomalies = self.store.spending_anomalies()
+            if anomalies:
+                lines = []
+                for a in anomalies[:5]:
+                    if a["new"]:
+                        lines.append(tr('{0} {1}: {2} – in den Vormonaten keine Ausgaben').format(
+                            a["icon"], a["category_name"], fmt_amount(a["spent"])))
+                    else:
+                        lines.append(tr('{0} {1}: {2} – Ø {3} (×{4})').format(
+                            a["icon"], a["category_name"], fmt_amount(a["spent"]),
+                            fmt_amount(a["average"]), f"{a['ratio']:.1f}".replace(".", ",")))
+                lines.append(tr('Verglichen wird mit dem Durchschnitt der bis zu 6 Zeiträume davor.'))
+                extras.append(self._notice_card(tr('Auffällige Ausgaben'), lines,
+                                                [(tr('Auswertungen'), lambda: self._go_to("stats"))]))
+        except Exception as exc:
+            print(f"Hinweise für die Übersicht fehlgeschlagen: {exc}")
         if extras:
             wrapper = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
             for card in extras:
@@ -3404,9 +3438,14 @@ class MainWindow(Gtk.Window):
         )
 
         dialog.run()
+        rules_applied = getattr(dialog, "rules_applied", False)
         dialog.destroy()
         self._reload_search_categories()
         self._run_search()
+        if rules_applied:
+            self._after_transactions_changed()
+            self._refresh_stats()
+            self._refresh_dashboard()
 
         self._refresh_day_list()
 
@@ -3463,6 +3502,17 @@ class MainWindow(Gtk.Window):
         progress_col.set_expand(True)
         self.budget_view.append_column(progress_col)
 
+        carry_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.budget_carry_check = Gtk.CheckButton(
+            label=tr('Nicht ausgegebenes Budget in den nächsten Zeitraum übertragen'))
+        self.budget_carry_check.set_active(self.store.get_budget_carryover())
+        self.budget_carry_check.connect("toggled", self._on_toggle_budget_carry)
+        carry_row.pack_start(self.budget_carry_check, False, False, 0)
+        carry_row.pack_start(_help_button(
+            tr('Was in einer Kategorie vom Budget übrig bleibt, wird zum Limit des Folgezeitraums addiert (Umschlag-Prinzip). Überziehungen werden nicht mitgenommen, der Übertrag wird höchstens über die letzten 12 Zeiträume aufgerollt. Standardmäßig ist das aus.')),
+            False, False, 0)
+        box.pack_start(carry_row, False, False, 0)
+
         btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         box.pack_start(btn_box, False, False, 0)
 
@@ -3513,10 +3563,16 @@ class MainWindow(Gtk.Window):
                 marker = {"warn": "⚠ ", "full": "⚠ ", "over": "⛔ "}.get(level, "")
                 self.budget_store.append([
                     r["category_id"], label,
-                    fmt_amount(limit_amount) + ("  ↺" if r["inherited_from"] else ""),
+                    fmt_amount(limit_amount) + ("  ↺" if r["inherited_from"] else "")
+                    + ("  " + tr('(inkl. {0} Übertrag)').format(fmt_amount(r["carry"])) if r.get("carry") else ""),
                     fmt_amount(spent), fmt_amount(remaining), fraction,
                     color or theme.current()["text"], True, f"{marker}{percent:.0f} %",
                 ])
+
+    def _on_toggle_budget_carry(self, widget):
+        self.store.set_budget_carryover(widget.get_active())
+        self._refresh_budgets_tab()
+        self._refresh_dashboard()
 
     def _on_set_budget(self, widget):
         selection = self.budget_view.get_selection()
@@ -3829,6 +3885,51 @@ class MainWindow(Gtk.Window):
         self.cashflow_months_combo.connect("changed", self._refresh_cashflow)
         self.cashflow_estimate_check.connect("toggled", self._refresh_cashflow)
 
+        # -- Abschnitt: Kommende Buchungen --
+        up_frame = Gtk.Frame(label=tr('Kommende Buchungen'))
+        box.pack_start(up_frame, False, False, 0)
+        up_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        up_box.set_border_width(8)
+        up_frame.add(up_box)
+        up_controls = Gtk.Box(spacing=8)
+        up_box.pack_start(up_controls, False, False, 0)
+        up_controls.pack_start(Gtk.Label(label=tr('Zeitraum:')), False, False, 0)
+        self.upcoming_days_combo = Gtk.ComboBoxText()
+        for n in (14, 30, 60, 90):
+            self.upcoming_days_combo.append(str(n), tr('{0} Tage').format(n))
+        self.upcoming_days_combo.set_active_id("30")
+        up_controls.pack_start(self.upcoming_days_combo, False, False, 0)
+        up_controls.pack_start(_help_button(
+            tr('Alle schon eingetragenen Buchungen des Girokontos der nächsten Tage – auch aus wiederkehrenden Vorlagen – mit dem Kontostand danach. So siehst du, ob das Konto vor dem Gehaltseingang knapp wird. ↺ = wiederkehrend, ◔ = Sparbeitrag. Nicht eingetragene Alltagsausgaben fehlen; das ist keine Vorhersage.')),
+            False, False, 0)
+        self.upcoming_label = Gtk.Label(xalign=0)
+        self.upcoming_label.set_line_wrap(True)
+        up_box.pack_start(self.upcoming_label, False, False, 0)
+        # Datum, Beschreibung, Kategorie, Betrag, Kontostand danach, Farbe Saldo, Farbe Betrag
+        self.upcoming_store = Gtk.ListStore(str, str, str, str, str, str, str)
+        self.upcoming_view = Gtk.TreeView(model=self.upcoming_store)
+        for i, title in enumerate((tr('Datum'), tr('Beschreibung'), tr('Kategorie'),
+                                   tr('Betrag'), tr('Kontostand danach'))):
+            renderer = Gtk.CellRendererText()
+            if i >= 3:
+                renderer.set_property("xalign", 1.0)
+            attrs = {"text": i}
+            if i == 3:
+                attrs.update(foreground=6)
+            if i == 4:
+                attrs.update(foreground=5)
+            column = Gtk.TreeViewColumn(title, renderer, **attrs)
+            column.set_resizable(True)
+            if i == 1:
+                column.set_expand(True)
+            self.upcoming_view.append_column(column)
+        up_scroll = Gtk.ScrolledWindow()
+        up_scroll.set_min_content_height(190)
+        up_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        up_scroll.add(self.upcoming_view)
+        up_box.pack_start(up_scroll, False, False, 0)
+        self.upcoming_days_combo.connect("changed", self._refresh_upcoming)
+
         # -- Abschnitt A: Notgroschen einrichten --
         ng_frame = Gtk.Frame(label=tr('Notgroschen einrichten (3–6 Monate Fixkosten)'))
         box.pack_start(ng_frame, False, False, 0)
@@ -4038,6 +4139,7 @@ class MainWindow(Gtk.Window):
                     tr('Aktueller Kontostand (berechnet): <b>{0}</b>').format(fmt_amount(balance))
                 )
         self._refresh_cashflow()
+        self._refresh_upcoming()
 
     def _on_payday_changed(self, *_args):
         self.store.set_payday(int(self.payday_spin.get_value()))
@@ -4099,6 +4201,40 @@ class MainWindow(Gtk.Window):
                 lines.append(tr('Keine Vormonate mit Buchungen – es zählen nur eingetragene und wiederkehrende Buchungen.'))
         self.cashflow_label.set_text("\n".join(lines))
         self.cashflow_area.queue_draw()
+
+    def _refresh_upcoming(self, *_args):
+        if not hasattr(self, "upcoming_store"):
+            return
+        self.upcoming_store.clear()
+        t = theme.current()
+        data = self.store.upcoming_bookings(int(self.upcoming_days_combo.get_active_id() or 30))
+        if data is None:
+            self.upcoming_label.set_text(tr('Erst oben einen Kontostand hinterlegen – dann erscheinen hier die kommenden Buchungen.'))
+            return
+
+        def short(iso):
+            d = datetime.date.fromisoformat(iso)
+            return f"{d.day:02d}.{d.month:02d}."
+        for it in data["items"]:
+            mark = (" ↺" if it["recurring"] else "") + (" ◔" if it["savings"] else "")
+            self.upcoming_store.append([
+                short(it["date"]), (it["description"] or it["category_name"]) + mark,
+                f"{it['icon']} {it['category_name']}", fmt_amount(it["amount"]),
+                fmt_amount(it["balance"]),
+                t["negative"] if it["balance"] < 0 else t["text"],
+                t["positive"] if it["amount"] > 0 else t["text"]])
+        if not data["items"]:
+            self.upcoming_label.set_text(tr('In den nächsten {0} Tagen sind keine Buchungen eingetragen. Kontostand heute: {1}.').format(
+                data["days"], fmt_amount(data["start_balance"])))
+            return
+        low = data["lowest"]
+        lines = [tr('Heute {0} → nach {1} Tagen {2}. Niedrigster Stand: {3} am {4}').format(
+            fmt_amount(data["start_balance"]), data["days"], fmt_amount(data["end_balance"]),
+            fmt_amount(low["balance"]), short(low["date"]))]
+        if data["first_negative"]:
+            lines.append(tr('Achtung: Am {0} liegt das Konto voraussichtlich im Minus.').format(
+                short(data["first_negative"]["date"])))
+        self.upcoming_label.set_text("\n".join(lines))
 
     def _on_draw_cashflow(self, widget, cr):
         labels, series, empty = self._cashflow_view
@@ -4461,6 +4597,39 @@ class MainWindow(Gtk.Window):
         self._update_tax_hint()
         tax_grid.attach(self.etf_tax_hint, 0, 6, 3, 1)
 
+        # -- Freibetrag-Tracker --
+        fb_frame = Gtk.Frame(label=tr('Freibetrag (Sparerpauschbetrag) im Jahr'))
+        box.pack_start(fb_frame, False, False, 0)
+        fb_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        fb_box.set_border_width(8)
+        fb_frame.add(fb_box)
+        fb_top = Gtk.Box(spacing=8)
+        fb_box.pack_start(fb_top, False, False, 0)
+        fb_top.pack_start(Gtk.Label(label=tr('Jahr:')), False, False, 0)
+        self.freibetrag_year_spin = Gtk.SpinButton(
+            adjustment=Gtk.Adjustment(value=datetime.date.today().year, lower=2000, upper=2100,
+                                       step_increment=1, page_increment=5), numeric=True)
+        self.freibetrag_year_spin.connect("value-changed", lambda w: self._refresh_freibetrag())
+        fb_top.pack_start(self.freibetrag_year_spin, False, False, 0)
+        fb_top.pack_start(_help_button(
+            tr('Hier pflegst du, wie viel deines Freistellungsauftrags je Bank/Depot schon verbraucht ist. Den verbrauchten Betrag findest du in der Steuerbescheinigung bzw. im Online-Banking deiner Bank – Plutos kennt deine Depots nicht und trägt ihn nicht selbst ein. Das ist eine Gedächtnisstütze, keine Steuerberatung.')),
+            False, False, 0)
+        self.freibetrag_label = Gtk.Label(xalign=0)
+        self.freibetrag_label.set_line_wrap(True)
+        fb_box.pack_start(self.freibetrag_label, False, False, 0)
+        self.freibetrag_bar = Gtk.ProgressBar()
+        fb_box.pack_start(self.freibetrag_bar, False, False, 0)
+        fb_buttons = Gtk.Box(spacing=8)
+        fb_box.pack_start(fb_buttons, False, False, 0)
+        fb_manage = Gtk.Button(label=tr('Freibetrag verwalten…'))
+        fb_manage.connect("clicked", self._on_manage_freibetrag)
+        fb_buttons.pack_start(fb_manage, False, False, 0)
+        fb_apply = Gtk.Button(label=tr('Restfreibetrag in Rechner übernehmen'))
+        fb_apply.set_tooltip_text(tr('Setzt den Sparerpauschbetrag im Rechner oben auf den noch freien Betrag.'))
+        fb_apply.connect("clicked", self._on_apply_freibetrag)
+        fb_buttons.pack_start(fb_apply, False, False, 0)
+        self._refresh_freibetrag()
+
         calc_btn = Gtk.Button(label=tr('Berechnen & Speichern'))
         calc_btn.connect("clicked", self._on_calculate_etf)
         box.pack_start(calc_btn, False, False, 0)
@@ -4524,17 +4693,25 @@ class MainWindow(Gtk.Window):
         box.pack_start(self.etf_mc_label, False, False, 0)
         self._etf_mc_view = None
 
+        self.etf_real_check = Gtk.CheckButton(label=tr('Werte in heutiger Kaufkraft anzeigen'))
+        self.etf_real_check.set_tooltip_text(tr('Zinst „Wert“ und „Gewinn“ mit der oben eingestellten Inflation auf heute ab. „Eingezahlt“ bleibt nominal.'))
+        self.etf_real_check.connect("toggled", lambda w: self._fill_etf_result_table())
+        box.pack_start(self.etf_real_check, False, False, 0)
+        self._etf_last_results = []
+
         self.etf_result_store = Gtk.ListStore(int, str, str, str, str)
         # jahr, sparrate, eingezahlt, wert, gewinn
         self.etf_result_view = Gtk.TreeView(model=self.etf_result_store)
         self.etf_result_view.set_size_request(-1, 220)
         box.pack_start(self.etf_result_view, False, False, 0)
+        self._etf_result_columns = {}
         for title, col_id in [(tr('Jahr'), 0), ("Sparrate", 1), ("Eingezahlt", 2),
                                ("Wert", 3), (tr('Gewinn'), 4)]:
             renderer = Gtk.CellRendererText()
             renderer.set_property("xalign", 1.0 if col_id > 0 else 0.0)
             column = Gtk.TreeViewColumn(tr(title), renderer, text=col_id)
             self.etf_result_view.append_column(column)
+            self._etf_result_columns[col_id] = column
 
         plan_manage_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         box.pack_start(plan_manage_box, False, False, 0)
@@ -4560,8 +4737,50 @@ class MainWindow(Gtk.Window):
         self.etf_compare_area.connect("draw", self._on_draw_etf_comparison)
         box.pack_start(self.etf_compare_area, False, False, 0)
 
+        box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 4)
+        cmp_title = Gtk.Label(xalign=0)
+        cmp_title.set_markup(tr('<b>Pläne vergleichen</b> – gespeicherte Pläne nebeneinander (Steuer wie oben eingestellt)'))
+        box.pack_start(cmp_title, False, False, 0)
+        self.etf_cmp_checks_box = Gtk.FlowBox()
+        self.etf_cmp_checks_box.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.etf_cmp_checks_box.set_max_children_per_line(3)
+        box.pack_start(self.etf_cmp_checks_box, False, False, 0)
+        self._etf_cmp_selected = set()
+        self._etf_cmp_checks = {}
+        cmp_opts = Gtk.Box(spacing=8)
+        box.pack_start(cmp_opts, False, False, 0)
+        self.etf_cmp_real_check = Gtk.CheckButton(label=tr('in heutiger Kaufkraft'))
+        self.etf_cmp_real_check.connect("toggled", lambda w: self._refresh_etf_plan_compare())
+        cmp_opts.pack_start(self.etf_cmp_real_check, False, False, 0)
+        cmp_opts.pack_start(_help_button(
+            tr('Wählt mindestens zwei gespeicherte Pläne aus. Mit „in heutiger Kaufkraft“ werden Verlauf und Endwerte mit der Inflation aus dem Szenario-Feld oben auf heute abgezinst. Teilfreistellung, Steuersätze und Sparerpauschbetrag stammen aus den Steuer-Einstellungen oben (einfache Besteuerung am Ende, ohne Vorabpauschale). Das sind Rechenbeispiele, keine Prognose und keine Anlageempfehlung.')),
+            False, False, 0)
+        # Name, Laufzeit, Rate, Rendite, eingezahlt, Endwert, nach Steuern, nach Steuern (heute)
+        self.etf_cmp_store = Gtk.ListStore(str, str, str, str, str, str, str, str)
+        self.etf_cmp_view = Gtk.TreeView(model=self.etf_cmp_store)
+        self._etf_cmp_columns = []
+        for i, title in enumerate((tr('Plan'), tr('Laufzeit'), tr('Rate'), tr('Rendite p.a.'),
+                                   tr('Eingezahlt'), tr('Endwert vor Steuern'),
+                                   tr('Endwert nach Steuern'), tr('nach Steuern, heutige Kaufkraft'))):
+            renderer = Gtk.CellRendererText()
+            renderer.set_property("xalign", 1.0 if i else 0.0)
+            column = Gtk.TreeViewColumn(title, renderer, text=i)
+            column.set_expand(i == 0)
+            self.etf_cmp_view.append_column(column)
+            self._etf_cmp_columns.append(column)
+        box.pack_start(self.etf_cmp_view, False, False, 0)
+        self.etf_cmp_area = Gtk.DrawingArea()
+        self.etf_cmp_area.set_size_request(-1, 260)
+        self.etf_cmp_area.connect("draw", self._on_draw_etf_cmp)
+        box.pack_start(self.etf_cmp_area, False, False, 0)
+        self.etf_cmp_label = Gtk.Label(xalign=0)
+        self.etf_cmp_label.set_line_wrap(True)
+        box.pack_start(self.etf_cmp_label, False, False, 0)
+        self._etf_cmp_view = ([], [], "")
+
         self._refresh_etf_plan_selector()
         self._refresh_etf_comparison()
+        self._refresh_etf_plan_compare()
 
         for spin in (self.etf_amount_spin, self.etf_return_spin, self.etf_years_spin,
                      self.etf_increase_spin, self.etf_cap_spin, self.etf_basiszins_spin,
@@ -4569,6 +4788,10 @@ class MainWindow(Gtk.Window):
                      self.etf_pauschbetrag_spin, self.etf_spread_spin, self.etf_inflation_spin,
                      self.etf_vol_spin):
             spin.connect("value-changed", self._refresh_etf_scenarios)
+        self.etf_inflation_spin.connect("value-changed", lambda w: self._fill_etf_result_table())
+        for spin in (self.etf_teilfreistellung_spin, self.etf_kest_spin, self.etf_soli_spin,
+                     self.etf_pauschbetrag_spin, self.etf_inflation_spin):
+            spin.connect("value-changed", lambda w: self._refresh_etf_plan_compare())
         self.etf_vorab_check.connect("toggled", self._refresh_etf_scenarios)
         self._refresh_etf_scenarios()
         return outer
@@ -4693,13 +4916,8 @@ class MainWindow(Gtk.Window):
             )
             vorab_note = ""
 
-        self.etf_result_store.clear()
-        for r in results:
-            self.etf_result_store.append([
-                r["year"], fmt_amount(r["monthly_rate_amount"]),
-                fmt_amount(r["invested"]), fmt_amount(r["value"]),
-                fmt_amount(r["gain"]),
-            ])
+        self._etf_last_results = results
+        self._fill_etf_result_table()
 
         value_after_tax = tax.get("value_after_tax")
         final_tax_amount = tax.get("final_tax", tax.get("tax"))
@@ -4713,6 +4931,21 @@ class MainWindow(Gtk.Window):
         )
         self._refresh_etf_plan_selector()
         self._refresh_etf_comparison()
+        self._refresh_etf_plan_compare()
+
+    def _fill_etf_result_table(self):
+        real = self.etf_real_check.get_active()
+        infl = self.etf_inflation_spin.get_value()
+        self._etf_result_columns[3].set_title(tr('Wert (heutige Kaufkraft)') if real else tr('Wert'))
+        self._etf_result_columns[4].set_title(tr('Gewinn (heutige Kaufkraft)') if real else tr('Gewinn'))
+        self.etf_result_store.clear()
+        for r in self._etf_last_results:
+            value = FinanceStore.real_value(r["value"], r["year"], infl) if real else r["value"]
+            gain = value - r["invested"] if real else r["gain"]
+            self.etf_result_store.append([
+                r["year"], fmt_amount(r["monthly_rate_amount"]),
+                fmt_amount(r["invested"]), fmt_amount(value), fmt_amount(gain),
+            ])
 
     def _refresh_etf_plan_selector(self):
         """Befüllt die Auswahlliste mit ALLEN gespeicherten Plänen (nicht nur
@@ -4740,6 +4973,7 @@ class MainWindow(Gtk.Window):
             self.etf_summary_label.set_text("")
         self._refresh_etf_plan_selector()
         self._refresh_etf_comparison()
+        self._refresh_etf_plan_compare()
 
     def _refresh_etf_comparison(self):
         self._etf_comparison_data = []
@@ -4756,6 +4990,107 @@ class MainWindow(Gtk.Window):
             })
         if hasattr(self, "etf_compare_area"):
             self.etf_compare_area.queue_draw()
+
+    def _refresh_etf_plan_compare(self, *_args):
+        if not hasattr(self, "etf_cmp_store"):
+            return
+        plans = list(self.store.list_etf_plans())
+        known = {p["id"] for p in plans}
+        self._etf_cmp_selected &= known
+        if not getattr(self, "_etf_cmp_built", None) == [p["id"] for p in plans]:
+            for child in self.etf_cmp_checks_box.get_children():
+                child.destroy()
+            self._etf_cmp_checks = {}
+            for plan in plans:
+                check = Gtk.CheckButton(label=f"{plan['name']} ({plan['duration_years']} J.)")
+                check.set_active(plan["id"] in self._etf_cmp_selected)
+                check.connect("toggled", self._on_etf_cmp_toggled, plan["id"])
+                self._etf_cmp_checks[plan["id"]] = check
+                self.etf_cmp_checks_box.add(check)
+            self._etf_cmp_built = [p["id"] for p in plans]
+            self.etf_cmp_checks_box.show_all()
+        real = self.etf_cmp_real_check.get_active()
+        self._etf_cmp_columns[7].set_visible(real)
+        self.etf_cmp_store.clear()
+        chosen = [p["id"] for p in plans if p["id"] in self._etf_cmp_selected]
+        if len(chosen) < 2:
+            self._etf_cmp_view = ([], [], tr('Mindestens zwei gespeicherte Pläne ankreuzen, um sie zu vergleichen.'))
+            self.etf_cmp_label.set_text("")
+            self.etf_cmp_area.queue_draw()
+            return
+        infl = self.etf_inflation_spin.get_value()
+        result = self.store.compare_etf_plans(
+            chosen, inflation_percent=infl,
+            teilfreistellung_percent=self.etf_teilfreistellung_spin.get_value(),
+            kapitalertragsteuer_percent=self.etf_kest_spin.get_value(),
+            soli_percent=self.etf_soli_spin.get_value(),
+            sparerpauschbetrag=self.etf_pauschbetrag_spin.get_value())
+        longest = max(r["years"] for r in result)
+        series = []
+        for i, r in enumerate(result):
+            self.etf_cmp_store.append([
+                r["name"], tr('{0} Jahre').format(r["years"]), fmt_amount(r["monthly"]),
+                f"{r['annual_return']:.2f} %", fmt_amount(r["invested"]), fmt_amount(r["value"]),
+                fmt_amount(r["value_after_tax"]), fmt_amount(r["real_value_after_tax"])])
+            key = "real_value" if real else "value"
+            values = [row[key] for row in r["series"]] + [None] * (longest - r["years"])
+            series.append({"name": r["name"], "color": color_for_index(i), "values": values})
+        self._etf_cmp_view = ([tr('J{0}').format(y) for y in range(1, longest + 1)], series, "")
+        best = max(result, key=lambda r: r["real_value_after_tax"] if real else r["value_after_tax"])
+        self.etf_cmp_label.set_text(
+            tr('Rechenbeispiel, keine Empfehlung: Bei den angenommenen Renditen ergibt „{0}“ den höchsten Endwert nach Steuern – er hängt aber stark von Annahmen, Laufzeit und eingezahlter Summe ab.').format(best["name"])
+            + (" " + tr('Werte in heutiger Kaufkraft bei {0} % Inflation.').format(f"{infl:g}") if real else ""))
+        self.etf_cmp_area.queue_draw()
+
+    def _on_etf_cmp_toggled(self, check, plan_id):
+        if check.get_active():
+            self._etf_cmp_selected.add(plan_id)
+        else:
+            self._etf_cmp_selected.discard(plan_id)
+        self._refresh_etf_plan_compare()
+
+    def _on_draw_etf_cmp(self, widget, cr):
+        labels, series, empty = self._etf_cmp_view
+        return _draw_band_chart(widget, cr, labels, series, empty_text=empty)
+
+    # -- Freibetrag --
+
+    def _refresh_freibetrag(self, *_args):
+        if not hasattr(self, "freibetrag_label"):
+            return
+        year = int(self.freibetrag_year_spin.get_value())
+        f = self.store.get_freibetrag(year)
+        if not f["configured"] or not f["depots"]:
+            self.freibetrag_label.set_text(tr('Für {0} ist noch kein Freistellungsauftrag eingetragen. Über „Freibetrag verwalten…“ kannst du Depots mit ihrem Auftrag und dem schon verbrauchten Betrag anlegen.').format(year))
+            self.freibetrag_bar.set_fraction(0.0)
+            self.freibetrag_bar.set_text("")
+            self.freibetrag_bar.set_show_text(False)
+            return
+        lines = [tr('{0}: Freistellungsaufträge {1} · verbraucht {2} · noch frei {3}').format(
+            year, fmt_amount(f["total_allowance"]), fmt_amount(f["total_used"]), fmt_amount(f["remaining"]))]
+        for d in f["depots"]:
+            lines.append(f"• {d['name']}: {fmt_amount(min(d['used'], d['allowance']))} / {fmt_amount(d['allowance'])}")
+        lines.append(tr('Der verbrauchte Betrag stammt aus der Steuerbescheinigung deiner Bank und wird von Hand gepflegt.'))
+        self.freibetrag_label.set_text("\n".join(lines))
+        frac = f["total_used"] / f["total_allowance"] if f["total_allowance"] else 0.0
+        self.freibetrag_bar.set_fraction(max(0.0, min(1.0, frac)))
+        self.freibetrag_bar.set_show_text(True)
+        self.freibetrag_bar.set_text(f"{frac * 100:.0f} %")
+
+    def _on_manage_freibetrag(self, widget):
+        dialog = FreibetragDialog(self, self.store, int(self.freibetrag_year_spin.get_value()))
+        if dialog.run() == Gtk.ResponseType.OK:
+            dialog.save()
+        dialog.destroy()
+        self._refresh_freibetrag()
+
+    def _on_apply_freibetrag(self, widget):
+        f = self.store.get_freibetrag(int(self.freibetrag_year_spin.get_value()))
+        if not f["configured"] or not f["depots"]:
+            _run_message_dialog(self, Gtk.MessageType.INFO, Gtk.ButtonsType.OK,
+                                tr('Bitte zuerst über „Freibetrag verwalten…“ einen Freistellungsauftrag eintragen.'))
+            return
+        self.etf_pauschbetrag_spin.set_value(max(0.0, min(5000.0, f["remaining"])))
 
     def _on_draw_etf_comparison(self, widget, cr):
         width = widget.get_allocated_width()
@@ -4843,6 +5178,7 @@ class MainWindow(Gtk.Window):
         self.stats_view_combo = Gtk.ComboBoxText()
         self.stats_view_combo.append("kategorien", tr('Ausgaben nach Kategorie (Kreisdiagramm)'))
         self.stats_view_combo.append("trend", tr('Einnahmen/Ausgaben-Trend'))
+        self.stats_view_combo.append("vermoegen", tr('Vermögensverlauf'))
         self.stats_view_combo.append("fluss", tr('Geldfluss (Sankey-Diagramm)'))
         self.stats_view_combo.append("vergleich", tr('Kategorien vergleichen'))
         self.stats_view_combo.append("jahresvergleich", tr('Jahresübersicht (mit Vorjahr)'))
@@ -4859,6 +5195,7 @@ class MainWindow(Gtk.Window):
 
         self.stats_stack.add_named(self._build_pie_section(), "kategorien")
         self.stats_stack.add_named(self._build_trend_section(), "trend")
+        self.stats_stack.add_named(self._build_wealth_section(), "vermoegen")
         self.stats_stack.add_named(self._build_sankey_section(), "fluss")
         self.stats_stack.add_named(self._build_compare_section(), "vergleich")
         self.stats_stack.add_named(self._build_year_compare_section(), "jahresvergleich")
@@ -4911,6 +5248,10 @@ class MainWindow(Gtk.Window):
         trend_nav.pack_start(self.trend_months_spin, False, False, 0)
         trend_nav.pack_start(Gtk.Label(label=tr('Monate (bezogen auf den gewählten Monat)')),
                               False, False, 0)
+        self.trend_prev_check = Gtk.CheckButton(label=tr('Vorjahr zeigen'))
+        self.trend_prev_check.set_tooltip_text(tr('Blendet als Strich in jedem Balken den Wert des gleichen Monats im Vorjahr ein.'))
+        self.trend_prev_check.connect("toggled", lambda w: self._refresh_stats())
+        trend_nav.pack_start(self.trend_prev_check, False, False, 6)
 
         legend_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         trend_nav.pack_end(legend_box, False, False, 0)
@@ -4929,6 +5270,72 @@ class MainWindow(Gtk.Window):
         trend_section.pack_start(self.trend_area, True, True, 0)
 
         return trend_section
+
+    def _build_wealth_section(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        controls = Gtk.Box(spacing=8)
+        box.pack_start(controls, False, False, 0)
+        controls.pack_start(Gtk.Label(label=tr('Vermögensverlauf – Zeitraum:')), False, False, 0)
+        self.wealth_months_combo = Gtk.ComboBoxText()
+        for n in (6, 12, 24):
+            self.wealth_months_combo.append(str(n), tr('{0} Monate').format(n))
+        self.wealth_months_combo.set_active_id("12")
+        controls.pack_start(self.wealth_months_combo, False, False, 0)
+        self.wealth_forecast_check = Gtk.CheckButton(label=tr('Hochrechnung'))
+        controls.pack_start(self.wealth_forecast_check, False, False, 0)
+        controls.pack_start(_help_button(
+            tr('Gesamtvermögen aller Konten (inkl. Notgroschen-Unterkonto) jeweils zum Monatsende, der letzte Punkt ist heute. Monate vor dem Stichtag des Startguthabens fehlen. Die gestrichelte Hochrechnung schreibt die schon eingetragenen künftigen Buchungen und den Durchschnitt deiner Alltagsbuchungen für 6 Monate fort – das ist eine Fortschreibung, keine Vorhersage.')),
+            False, False, 0)
+        self.wealth_area = Gtk.DrawingArea()
+        self.wealth_area.set_size_request(-1, 340)
+        self.wealth_area.connect("draw", self._on_draw_wealth)
+        box.pack_start(self.wealth_area, True, True, 0)
+        self.wealth_label = Gtk.Label(xalign=0)
+        self.wealth_label.set_line_wrap(True)
+        box.pack_start(self.wealth_label, False, False, 0)
+        self._wealth_view = ([], [], "")
+        self.wealth_months_combo.connect("changed", lambda w: self._refresh_wealth())
+        self.wealth_forecast_check.connect("toggled", lambda w: self._refresh_wealth())
+        return box
+
+    def _refresh_wealth(self):
+        if not hasattr(self, "wealth_area"):
+            return
+        months_n = int(self.wealth_months_combo.get_active_id() or 12)
+        fc_n = 6 if self.wealth_forecast_check.get_active() else 0
+        data = self.store.wealth_history(months_n, forecast_months=fc_n)
+        if data is None or not data["points"]:
+            self._wealth_view = ([], [], tr('Erst in der Finanzplanung einen Kontostand hinterlegen – dann erscheint hier der Vermögensverlauf.'))
+            self.wealth_label.set_text("")
+            self.wealth_area.queue_draw()
+            return
+
+        def short(month):
+            return f"{month[5:7]}/{month[2:4]}"
+        pts = data["points"]
+        labels = [short(p["month"]) for p in pts]
+        actual = [p["total"] for p in pts]
+        series = [{"name": tr('Gesamtvermögen'), "color": (0.2, 0.47, 0.75), "values": list(actual)}]
+        future = [f for f in data["forecast"] if f["month"] > pts[-1]["month"]]
+        if future:
+            labels += [short(f["month"]) for f in future]
+            series[0]["values"] += [None] * len(future)
+            series.append({"name": tr('Hochrechnung'), "color": (0.85, 0.55, 0.1), "dashed": True,
+                           "values": [None] * (len(pts) - 1) + [actual[-1]] + [f["total"] for f in future]})
+        self._wealth_view = (labels, series, "")
+        change = data["change"]
+        sign = "+" if change > 0 else ("−" if change < 0 else "")
+        lines = [tr('Heute {0}. Veränderung seit {1}: {2}{3}.').format(
+            fmt_amount(actual[-1]), short(pts[0]["month"]), sign, fmt_amount(abs(change)))]
+        if future:
+            lines.append(tr('Hochrechnung bis {0}: {1} (Fortschreibung, keine Vorhersage).').format(
+                short(future[-1]["month"]), fmt_amount(future[-1]["total"])))
+        self.wealth_label.set_text("\n".join(lines))
+        self.wealth_area.queue_draw()
+
+    def _on_draw_wealth(self, widget, cr):
+        labels, series, empty = self._wealth_view
+        return _draw_band_chart(widget, cr, labels, series, empty_text=empty)
 
     def _build_sankey_section(self):
         sankey_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -5544,8 +5951,12 @@ class MainWindow(Gtk.Window):
             self._pie_data.append((r["category_name"], r["icon"], r["total"], color_for_index(i)))
         self.pie_area.queue_draw()
 
-        self._trend_data = self.store.monthly_trend(self.trend_months, end_month=month_str)
+        if self.trend_prev_check.get_active():
+            self._trend_data = self.store.monthly_trend_prev_year(self.trend_months, end_month=month_str)
+        else:
+            self._trend_data = self.store.monthly_trend(self.trend_months, end_month=month_str)
         self.trend_area.queue_draw()
+        self._refresh_wealth()
 
         income_rows = self.store.income_by_category(month_str)
         left_nodes = [(r["category_name"], r["icon"], r["total"], color_for_index(i))
@@ -5676,7 +6087,9 @@ class MainWindow(Gtk.Window):
         plot_w = max(10, width - margin_left - margin_right)
         plot_h = max(10, height - margin_top - margin_bottom)
 
-        max_val = max([d["income"] for d in data] + [d["expense"] for d in data] + [1])
+        show_prev = "prev_expense" in data[0]
+        max_val = max([d["income"] for d in data] + [d["expense"] for d in data] + [1]
+                      + ([d["prev_income"] for d in data] + [d["prev_expense"] for d in data] if show_prev else []))
 
         # Achsen
         cr.set_source_rgba(*fg, 0.4)
@@ -5711,11 +6124,33 @@ class MainWindow(Gtk.Window):
             cr.rectangle(x0 + bar_w + 3, height - margin_bottom - expense_h, bar_w, expense_h)
             cr.fill()
 
+            if show_prev:  # Vorjahreswerte als Strich über/in dem Balken
+                cr.set_source_rgba(*fg, 0.9)
+                cr.set_line_width(2.5)
+                for k, key in enumerate(("prev_income", "prev_expense")):
+                    if d[key] > 0:
+                        yy = height - margin_bottom - (d[key] / max_val) * plot_h
+                        xx = x0 + k * (bar_w + 3)
+                        cr.move_to(xx - 2, yy)
+                        cr.line_to(xx + bar_w + 2, yy)
+                        cr.stroke()
+                cr.set_line_width(1)
+
             cr.set_source_rgba(*fg, 0.9)
             label = datetime.datetime.strptime(d["month"], "%Y-%m").strftime("%m/%y")
             text_extents = cr.text_extents(label)
             cr.move_to(x0 + bar_w - text_extents.width / 2, height - margin_bottom + 16)
             cr.show_text(label)
+
+        if show_prev:
+            cr.set_source_rgba(*fg, 0.9)
+            cr.set_line_width(2.5)
+            cr.move_to(width - margin_right - 110, 12)
+            cr.line_to(width - margin_right - 94, 12)
+            cr.stroke()
+            cr.set_line_width(1)
+            cr.move_to(width - margin_right - 88, 16)
+            cr.show_text(tr('Vorjahr'))
 
         return False
 
@@ -6081,6 +6516,26 @@ class MainWindow(Gtk.Window):
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         root.set_border_width(10)
 
+        row0 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        root.pack_start(row0, False, False, 0)
+        row0.pack_start(Gtk.Label(label=tr('Gespeicherte Suchen:')), False, False, 0)
+        self.saved_search_combo = Gtk.ComboBoxText()
+        self.saved_search_combo.set_size_request(180, -1)
+        self.saved_search_combo.connect("changed", self._on_saved_search_selected)
+        row0.pack_start(self.saved_search_combo, False, False, 0)
+        save_search_btn = Gtk.Button(label=tr('Suche speichern…'))
+        save_search_btn.connect("clicked", self._on_save_search)
+        row0.pack_start(save_search_btn, False, False, 0)
+        del_search_btn = Gtk.Button(label=tr('Löschen'))
+        del_search_btn.connect("clicked", self._on_delete_saved_search)
+        row0.pack_start(del_search_btn, False, False, 0)
+        row0.pack_start(_help_button(
+            tr('Speichert die aktuellen Filter (Text, Art, Kategorie, Zeitraum, Betrag) unter einem Namen, z. B. „Auto 2025“. Relative Zeiträume wie „Dieses Jahr“ werden beim Laden neu berechnet.')),
+            False, False, 0)
+        dup_btn = Gtk.Button(label=tr('Doppelte Buchungen suchen…'))
+        dup_btn.connect("clicked", self._on_find_duplicates)
+        row0.pack_end(dup_btn, False, False, 0)
+
         row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         root.pack_start(row1, False, False, 0)
         self.search_text = Gtk.SearchEntry()
@@ -6174,8 +6629,108 @@ class MainWindow(Gtk.Window):
             False, False, 0)
 
         self._reload_search_categories()
+        self._reload_saved_searches()
         self._run_search()
         return root
+
+    # -- gespeicherte Suchen --
+
+    def _reload_saved_searches(self, select=None):
+        self._search_loading = True
+        try:
+            self.saved_search_combo.remove_all()
+            self.saved_search_combo.append("", tr('– keine –'))
+            for item in self.store.list_saved_searches():
+                self.saved_search_combo.append(item["name"], item["name"])
+            if not (select and self.saved_search_combo.set_active_id(select)):
+                self.saved_search_combo.set_active(0)
+        finally:
+            self._search_loading = False
+
+    def _current_search_filters(self):
+        category_id = self.search_category.get_active_id()
+        filters = {"text": self.search_text.get_text(), "kind": self.search_kind.get_active_id() or "",
+                   "category_id": int(category_id) if category_id else None,
+                   "period": self.search_period.get_active_id() or "alle",
+                   "min_amount": self.search_min.get_value() or None,
+                   "max_amount": self.search_max.get_value() or None,
+                   "include_future": self.search_future.get_active()}
+        if filters["period"] == "eigen":
+            filters["date_from"] = self._parse_search_date(self.search_from.get_text())
+            filters["date_to"] = self._parse_search_date(self.search_to.get_text())
+        return filters
+
+    def _apply_search_filters(self, f):
+        self._search_loading = True
+        try:
+            self.search_text.set_text(f.get("text") or "")
+            self.search_kind.set_active_id(f.get("kind") or "")
+            cat = f.get("category_id")
+            if not (cat is not None and self.search_category.set_active_id(str(cat))):
+                self.search_category.set_active(0)
+            self.search_min.set_value(f.get("min_amount") or 0)
+            self.search_max.set_value(f.get("max_amount") or 0)
+            self.search_future.set_active(bool(f.get("include_future")))
+            period = f.get("period") or ("eigen" if f.get("date_from") or f.get("date_to") else "alle")
+            self.search_period.set_active_id(period)
+            if period == "eigen":
+                for entry, key in ((self.search_from, "date_from"), (self.search_to, "date_to")):
+                    entry.set_text(datetime.date.fromisoformat(f[key]).strftime("%d.%m.%Y") if f.get(key) else "")
+        finally:
+            self._search_loading = False
+        self._run_search()
+
+    def _on_saved_search_selected(self, combo):
+        if getattr(self, "_search_loading", False):
+            return
+        name = combo.get_active_id()
+        if not name:
+            return
+        for item in self.store.list_saved_searches():
+            if item["name"] == name:
+                self._apply_search_filters(item["filters"])
+                break
+
+    def _on_save_search(self, widget):
+        dialog = Gtk.Dialog(title=tr('Suche speichern'), transient_for=self, flags=0)
+        dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_SAVE, Gtk.ResponseType.OK)
+        area = dialog.get_content_area()
+        area.set_border_width(10)
+        area.set_spacing(6)
+        area.pack_start(Gtk.Label(label=tr('Name der Suche:'), xalign=0.0), False, False, 0)
+        entry = Gtk.Entry()
+        entry.set_activates_default(True)
+        entry.set_text(self.saved_search_combo.get_active_id() or "")
+        area.pack_start(entry, False, False, 0)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        dialog.show_all()
+        name = ""
+        if dialog.run() == Gtk.ResponseType.OK:
+            name = entry.get_text().strip()
+        dialog.destroy()
+        if not name:
+            return
+        self.store.save_search(name, self._current_search_filters())
+        self._reload_saved_searches(select=name)
+
+    def _on_delete_saved_search(self, widget):
+        name = self.saved_search_combo.get_active_id()
+        if not name:
+            return
+        if _run_message_dialog(self, Gtk.MessageType.QUESTION, Gtk.ButtonsType.OK_CANCEL,
+                               tr('Gespeicherte Suche „{0}“ löschen?').format(name)) == Gtk.ResponseType.OK:
+            self.store.delete_saved_search(name)
+            self._reload_saved_searches()
+
+    def _on_find_duplicates(self, widget):
+        dialog = DuplicatesDialog(self, self.store)
+        dialog.run()
+        changed = dialog.deleted
+        dialog.destroy()
+        if changed:
+            self._after_transactions_changed()
+            self._refresh_stats()
+            self._refresh_dashboard()
 
     def _reload_search_categories(self):
         current = self.search_category.get_active_id()
@@ -6218,7 +6773,7 @@ class MainWindow(Gtk.Window):
         self._run_search()
 
     def _run_search(self, *_args):
-        if not hasattr(self, "search_store"):
+        if not hasattr(self, "search_store") or getattr(self, "_search_loading", False):
             return
         if self.search_period.get_active_id() == "alle":
             date_from = date_to = None
@@ -6291,6 +6846,7 @@ class MainWindow(Gtk.Window):
             label.set_max_width_chars(10)
             label.set_hexpand(True)
             box.pack_start(label, False, False, 0)
+            return label
 
         def button(box, label, callback):
             btn = Gtk.Button(label=label)
@@ -6322,8 +6878,11 @@ class MainWindow(Gtk.Window):
         button(row, tr('Backup als JSON exportieren…'), self._on_export_json)
         button(row, tr('Backup aus JSON importieren…'), self._on_import_json)
         box.pack_start(row, False, False, 0)
-        text(box, tr('Automatische Sicherung: Beim ersten Start eines Tages legt Plutos eine Kopie der Datenbank in {0} an (die letzten {1} bleiben erhalten).').format(self.store.backup_dir, self.store.BACKUP_KEEP))
-        button(box, tr('Datenbank jetzt sichern'), self._on_backup_now)
+        self.backup_info_label = text(box, tr('Automatische Sicherung: Beim ersten Start eines Tages legt Plutos eine Kopie der Datenbank in {0} an (die letzten {1} bleiben erhalten).').format(self.store.backup_dir, self.store.get_backup_keep()))
+        row = Gtk.Box(spacing=8)
+        button(row, tr('Datenbank jetzt sichern'), self._on_backup_now)
+        button(row, tr('Sicherungen verwalten…'), self._on_manage_backups)
+        box.pack_start(row, False, False, 0)
 
         box = section(tr('Synchronisation & Inbox'))
         text(box, tr('Mit einem Sync-Ordner (z. B. per Syncthing) kannst du Plutos auf mehreren Geräten nutzen: Beim Beenden legt Plutos einen Snapshot der Datenbank dort ab; beim Start wird ein neuerer Stand eines anderen Geräts zum Laden angeboten. Wichtig: Es gewinnt immer ein ganzer Stand – bitte nicht auf zwei Geräten gleichzeitig arbeiten.'))
@@ -6561,6 +7120,32 @@ class MainWindow(Gtk.Window):
             self.export_status_label.set_text(
                 "Neustart erforderlich, damit die Sprache wirksam wird. / "
                 "Please restart Plutos to apply the language.")
+
+    def _reload_everything(self):
+        """Lädt nach dem Zurückspielen einer Sicherung alle Ansichten neu."""
+        self.store.ensure_horizon(datetime.date.today())
+        self._after_transactions_changed()
+        self._reload_search_categories()
+        self._reload_saved_searches()
+        for name in ("_refresh_goals_tab", "_refresh_stats", "_refresh_dashboard",
+                     "_refresh_etf_plan_selector", "_refresh_etf_comparison", "_refresh_etf_plan_compare",
+                     "_refresh_freibetrag", "_refresh_upcoming"):
+            fn = getattr(self, name, None)
+            if fn:
+                try:
+                    fn()
+                except Exception as exc:
+                    print(f"Aktualisieren fehlgeschlagen ({name}): {exc}")
+
+    def _on_manage_backups(self, widget):
+        dialog = BackupsDialog(self, self.store)
+        dialog.run()
+        restored = dialog.restored
+        dialog.destroy()
+        self.backup_info_label.set_text(tr('Automatische Sicherung: Beim ersten Start eines Tages legt Plutos eine Kopie der Datenbank in {0} an (die letzten {1} bleiben erhalten).').format(self.store.backup_dir, self.store.get_backup_keep()))
+        if restored:
+            self._reload_everything()
+            self.export_status_label.set_text(tr('Sicherung wiederhergestellt.'))
 
     def _on_backup_now(self, widget):
         path = self.store.create_db_backup(force=True)
@@ -7469,6 +8054,7 @@ class CategoryManagerDialog(Gtk.Dialog):
     def _on_rules(self, widget):
         dialog = CategoryRulesDialog(self, self.store)
         dialog.run()
+        self.rules_applied = dialog.applied
         dialog.destroy()
 
     def _refresh(self):
@@ -7574,6 +8160,7 @@ class CategoryRulesDialog(Gtk.Dialog):
         self.add_buttons(Gtk.STOCK_CLOSE, Gtk.ResponseType.CLOSE)
         self.set_default_size(520, 460)
         self.store = store
+        self.applied = False
         area = self.get_content_area()
         area.set_border_width(10)
         area.set_spacing(6)
@@ -7602,6 +8189,11 @@ class CategoryRulesDialog(Gtk.Dialog):
             btn = Gtk.Button(label=label)
             btn.connect("clicked", handler)
             btn_box.pack_start(btn, False, False, 0)
+
+        apply_btn = Gtk.Button(label=tr('Auf vorhandene Buchungen anwenden…'))
+        apply_btn.set_tooltip_text(tr('Betrifft nur Buchungen, die noch in einer „Sonstige …“-Kategorie liegen. Bewusst gewählte Kategorien bleiben unverändert.'))
+        apply_btn.connect("clicked", self._on_apply_existing)
+        btn_box.pack_end(apply_btn, False, False, 0)
 
         test_row = Gtk.Box(spacing=6)
         area.pack_start(test_row, False, False, 0)
@@ -7666,6 +8258,21 @@ class CategoryRulesDialog(Gtk.Dialog):
         if selected:
             self.store.delete_category_rule(selected[0])
             self._refresh()
+
+    def _on_apply_existing(self, widget):
+        preview = self.store.apply_rules_to_existing(dry_run=True)
+        if not preview:
+            _run_message_dialog(self, Gtk.MessageType.INFO, Gtk.ButtonsType.OK,
+                                tr('Keine Buchung in einer „Sonstige …“-Kategorie passt zu einer Regel.'))
+            return
+        dialog = RulesPreviewDialog(self, preview)
+        confirmed = dialog.run() == Gtk.ResponseType.OK
+        dialog.destroy()
+        if confirmed:
+            done = self.store.apply_rules_to_existing(dry_run=False)
+            self.applied = True
+            _run_message_dialog(self, Gtk.MessageType.INFO, Gtk.ButtonsType.OK,
+                                tr('{0} Buchung(en) neu zugeordnet.').format(len(done)))
 
 
 class CategoryEditDialog(FormDialog):
@@ -8133,6 +8740,288 @@ class ImportReviewDialog(Gtk.Dialog):
             self.deleted += 1
         self.ids = [i for i in self.ids if i not in ids]
         self._refresh()
+
+
+class RulesPreviewDialog(Gtk.Dialog):
+    """Vorschau: welche Buchungen die Kategorie-Regeln neu zuordnen würden."""
+
+    def __init__(self, parent, preview):
+        super().__init__(title=tr('Regeln anwenden – Vorschau'), transient_for=parent, flags=0)
+        self.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+                         tr('Jetzt zuordnen'), Gtk.ResponseType.OK)
+        self.set_default_size(640, 400)
+        area = self.get_content_area()
+        area.set_border_width(10)
+        area.set_spacing(6)
+        hint = Gtk.Label(label=tr('{0} Buchung(en) in „Sonstige …“-Kategorien würden einer anderen Kategorie zugeordnet. Alle anderen Buchungen bleiben unverändert.').format(len(preview)), xalign=0)
+        hint.set_line_wrap(True)
+        hint.set_max_width_chars(60)
+        area.pack_start(hint, False, False, 0)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_shadow_type(Gtk.ShadowType.IN)
+        area.pack_start(scroller, True, True, 0)
+        store = Gtk.ListStore(str, str, str, str)
+        for p in preview:
+            store.append([datetime.date.fromisoformat(p["date"]).strftime("%d.%m.%Y"),
+                          p["description"], fmt_amount(p["amount"]), f"{p['from_name']} → {p['to_name']}"])
+        view = Gtk.TreeView(model=store)
+        for i, title in enumerate((tr('Datum'), tr('Beschreibung'), tr('Betrag'), tr('Kategorie'))):
+            renderer = Gtk.CellRendererText()
+            if i == 2:
+                renderer.set_property("xalign", 1.0)
+            col = Gtk.TreeViewColumn(title, renderer, text=i)
+            col.set_expand(i in (1, 3))
+            view.append_column(col)
+        scroller.add(view)
+        self.show_all()
+
+
+class DuplicatesDialog(Gtk.Dialog):
+    """Findet Buchungen mit gleichem Datum, Betrag und gleicher Beschreibung."""
+
+    def __init__(self, parent, store: FinanceStore):
+        super().__init__(title=tr('Doppelte Buchungen'), transient_for=parent, flags=0)
+        self.add_buttons(Gtk.STOCK_CLOSE, Gtk.ResponseType.CLOSE)
+        self.set_default_size(680, 440)
+        self.store = store
+        self.deleted = 0
+        area = self.get_content_area()
+        area.set_border_width(10)
+        area.set_spacing(6)
+        self.hint = Gtk.Label(xalign=0)
+        self.hint.set_line_wrap(True)
+        self.hint.set_max_width_chars(70)
+        area.pack_start(self.hint, False, False, 0)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_shadow_type(Gtk.ShadowType.IN)
+        area.pack_start(scroller, True, True, 0)
+        self.list_store = Gtk.ListStore(int, str, str, str, str, str)  # id, Datum, Beschreibung, Betrag, Kategorie, Gruppe
+        self.view = Gtk.TreeView(model=self.list_store)
+        for i, title in enumerate((tr('Datum'), tr('Beschreibung'), tr('Betrag'), tr('Kategorie'), tr('Gruppe')), start=1):
+            renderer = Gtk.CellRendererText()
+            if i == 3:
+                renderer.set_property("xalign", 1.0)
+            col = Gtk.TreeViewColumn(title, renderer, text=i)
+            col.set_expand(i == 2)
+            self.view.append_column(col)
+        scroller.add(self.view)
+        delete = Gtk.Button(label=tr('Diese Buchung löschen'))
+        delete.set_halign(Gtk.Align.START)
+        delete.connect("clicked", self._on_delete)
+        area.pack_start(delete, False, False, 0)
+        self._refresh()
+        self.show_all()
+
+    def _refresh(self):
+        self.list_store.clear()
+        groups = self.store.find_duplicate_groups()
+        for n, g in enumerate(groups, start=1):
+            for r in g["rows"]:
+                self.list_store.append([
+                    r["id"], datetime.date.fromisoformat(g["date"]).strftime("%d.%m.%Y"),
+                    r["description"] or "", fmt_amount(g["amount"]),
+                    f"{r['icon']} {r['category_name']}", f"#{n}"])
+        if groups:
+            self.hint.set_text(tr('{0} Gruppe(n) mit gleichem Datum, Betrag und gleicher Beschreibung. Markiere die überzählige Buchung einer Gruppe und lösche sie – nicht jede Wiederholung ist ein Fehler (z. B. zweimal derselbe Einkauf).').format(len(groups)))
+        else:
+            self.hint.set_text(tr('Keine doppelten Buchungen gefunden.'))
+
+    def _on_delete(self, widget):
+        model, tree_iter = self.view.get_selection().get_selected()
+        if tree_iter is None:
+            return
+        self.store.delete_transaction(model[tree_iter][0])
+        self.deleted += 1
+        self._refresh()
+
+
+class FreibetragDialog(Gtk.Dialog):
+    """Freistellungsaufträge und verbrauchten Freibetrag je Depot und Jahr pflegen."""
+
+    def __init__(self, parent, store: FinanceStore, year):
+        super().__init__(title=tr('Freibetrag verwalten'), transient_for=parent, flags=0)
+        self.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_SAVE, Gtk.ResponseType.OK)
+        self.set_default_size(560, 380)
+        self.store = store
+        self.year = year
+        self._cache = {}   # Jahr -> [[name, allowance, used], ...] (noch nicht gespeichert)
+        area = self.get_content_area()
+        area.set_border_width(10)
+        area.set_spacing(6)
+        top = Gtk.Box(spacing=8)
+        area.pack_start(top, False, False, 0)
+        top.pack_start(Gtk.Label(label=tr('Jahr:')), False, False, 0)
+        self.year_spin = Gtk.SpinButton(
+            adjustment=Gtk.Adjustment(value=year, lower=2000, upper=2100, step_increment=1, page_increment=5),
+            numeric=True)
+        self.year_spin.connect("value-changed", self._on_year_changed)
+        top.pack_start(self.year_spin, False, False, 0)
+        hint = Gtk.Label(label=tr('Je Zeile ein Depot bzw. eine Bank: Freistellungsauftrag und bereits verbrauchter Betrag laut Steuerbescheinigung. Zellen per Doppelklick bearbeiten.'), xalign=0)
+        hint.set_line_wrap(True)
+        hint.set_max_width_chars(60)
+        area.pack_start(hint, False, False, 0)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_shadow_type(Gtk.ShadowType.IN)
+        area.pack_start(scroller, True, True, 0)
+        self.list_store = Gtk.ListStore(str, float, float)
+        self.view = Gtk.TreeView(model=self.list_store)
+        for i, title in enumerate((tr('Depot / Bank'), tr('Freistellungsauftrag (€)'), tr('Verbraucht (€)'))):
+            renderer = Gtk.CellRendererText()
+            renderer.set_property("editable", True)
+            if i:
+                renderer.set_property("xalign", 1.0)
+            renderer.connect("edited", self._on_cell_edited, i)
+            col = Gtk.TreeViewColumn(title, renderer)
+            col.set_cell_data_func(renderer, self._render_cell, i)
+            col.set_expand(i == 0)
+            self.view.append_column(col)
+        scroller.add(self.view)
+        btns = Gtk.Box(spacing=6)
+        area.pack_start(btns, False, False, 0)
+        add = Gtk.Button(label=tr('Zeile hinzufügen'))
+        add.connect("clicked", self._on_add)
+        btns.pack_start(add, False, False, 0)
+        remove = Gtk.Button(label=tr('Zeile entfernen'))
+        remove.connect("clicked", self._on_remove)
+        btns.pack_start(remove, False, False, 0)
+        self.total_label = Gtk.Label(xalign=1.0)
+        btns.pack_end(self.total_label, False, False, 0)
+        self._load(year)
+        self.show_all()
+
+    @staticmethod
+    def _render_cell(column, cell, model, tree_iter, index):
+        value = model[tree_iter][index]
+        cell.set_property("text", value if index == 0 else fmt_amount(value))
+
+    def _load(self, year):
+        self.year = year
+        self.list_store.clear()
+        rows = self._cache.get(year)
+        if rows is None:
+            rows = [[d["name"], d["allowance"], d["used"]] for d in self.store.get_freibetrag(year)["depots"]]
+        for r in rows:
+            self.list_store.append(r)
+        self._update_total()
+
+    def _stash(self):
+        self._cache[self.year] = [list(r) for r in self.list_store]
+
+    def _on_year_changed(self, spin):
+        self._stash()
+        self._load(int(spin.get_value()))
+
+    def _on_cell_edited(self, renderer, path, new_text, index):
+        if index == 0:
+            self.list_store[path][0] = new_text.strip() or tr('Depot')
+        else:
+            try:
+                value = float(new_text.replace("€", "").replace(".", "").replace(",", ".").strip()
+                              if "," in new_text else new_text.replace("€", "").strip())
+            except ValueError:
+                return
+            self.list_store[path][index] = max(0.0, value)
+        self._update_total()
+
+    def _on_add(self, widget):
+        self.list_store.append([tr('Depot {0}').format(len(self.list_store) + 1), 1000.0 if not len(self.list_store) else 0.0, 0.0])
+        self._update_total()
+
+    def _on_remove(self, widget):
+        model, tree_iter = self.view.get_selection().get_selected()
+        if tree_iter is not None:
+            model.remove(tree_iter)
+            self._update_total()
+
+    def _update_total(self):
+        total = sum(r[1] for r in self.list_store)
+        used = sum(min(r[2], r[1]) for r in self.list_store)
+        self.total_label.set_text(tr('Gesamt {0} · frei {1}').format(fmt_amount(total), fmt_amount(total - used)))
+
+    def save(self):
+        self._stash()
+        for year, rows in self._cache.items():
+            self.store.set_freibetrag(year, [{"name": r[0], "allowance": r[1], "used": r[2]} for r in rows])
+
+
+class BackupsDialog(Gtk.Dialog):
+    """Datenbank-Sicherungen ansehen, Aufbewahrung festlegen, eine wiederherstellen."""
+
+    def __init__(self, parent, store: FinanceStore):
+        super().__init__(title=tr('Sicherungen verwalten'), transient_for=parent, flags=0)
+        self.add_buttons(Gtk.STOCK_CLOSE, Gtk.ResponseType.CLOSE)
+        self.set_default_size(620, 440)
+        self.store = store
+        self.restored = False
+        area = self.get_content_area()
+        area.set_border_width(10)
+        area.set_spacing(6)
+        keep_row = Gtk.Box(spacing=8)
+        keep_row.pack_start(Gtk.Label(label=tr('Tägliche Sicherungen behalten:')), False, False, 0)
+        self.keep_spin = Gtk.SpinButton(
+            adjustment=Gtk.Adjustment(value=store.get_backup_keep(), lower=3, upper=90,
+                                       step_increment=1, page_increment=7), numeric=True)
+        self.keep_spin.connect("value-changed", self._on_keep_changed)
+        keep_row.pack_start(self.keep_spin, False, False, 0)
+        keep_row.pack_start(_help_button(
+            tr('Beim ersten Start eines Tages legt Plutos eine Kopie der Datenbank an. Es bleiben die letzten N dieser täglichen Sicherungen erhalten (3–90). Sicherungen mit Zusatz wie „vor-Update“ oder „vor-Wiederherstellung“ werden getrennt gezählt; davon bleiben die letzten 5.')),
+            False, False, 0)
+        area.pack_start(keep_row, False, False, 0)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_shadow_type(Gtk.ShadowType.IN)
+        area.pack_start(scroller, True, True, 0)
+        self.list_store = Gtk.ListStore(str, str, str, str)  # Pfad, Zeitpunkt, Größe, Art
+        self.view = Gtk.TreeView(model=self.list_store)
+        for i, title in enumerate((tr('Zeitpunkt'), tr('Größe'), tr('Art')), start=1):
+            renderer = Gtk.CellRendererText()
+            if i == 2:
+                renderer.set_property("xalign", 1.0)
+            col = Gtk.TreeViewColumn(title, renderer, text=i)
+            col.set_expand(i == 3)
+            self.view.append_column(col)
+        scroller.add(self.view)
+        self.folder_label = Gtk.Label(label=tr('Ordner: {0}').format(store.backup_dir), xalign=0)
+        self.folder_label.set_line_wrap(True)
+        self.folder_label.set_selectable(True)
+        area.pack_start(self.folder_label, False, False, 0)
+        restore = Gtk.Button(label=tr('Diese Sicherung wiederherstellen…'))
+        restore.set_halign(Gtk.Align.START)
+        restore.connect("clicked", self._on_restore)
+        area.pack_start(restore, False, False, 0)
+        self._refresh()
+        self.show_all()
+
+    def _refresh(self):
+        self.list_store.clear()
+        for b in self.store.list_db_backups():
+            size = f"{b['size'] / 1024:,.0f} KB".replace(",", ".")
+            self.list_store.append([str(b["path"]), b["mtime"].strftime("%d.%m.%Y %H:%M:%S"), size,
+                                    b["label"] or tr('täglich (automatisch)')])
+
+    def _on_keep_changed(self, spin):
+        self.store.set_backup_keep(int(spin.get_value()))
+
+    def _on_restore(self, widget):
+        model, tree_iter = self.view.get_selection().get_selected()
+        if tree_iter is None:
+            _run_message_dialog(self, Gtk.MessageType.INFO, Gtk.ButtonsType.OK,
+                                tr('Bitte zuerst eine Sicherung markieren.'))
+            return
+        path, when = model[tree_iter][0], model[tree_iter][1]
+        if _run_message_dialog(
+                self, Gtk.MessageType.WARNING, Gtk.ButtonsType.OK_CANCEL,
+                tr('Sicherung vom {0} wiederherstellen?').format(when),
+                tr('Alle aktuellen Daten werden durch den Stand der Sicherung ersetzt. Vorher legt Plutos automatisch eine Sicherung des jetzigen Stands an („vor-Wiederherstellung“).')) != Gtk.ResponseType.OK:
+            return
+        try:
+            self.store.restore_db_backup(path)
+        except ValueError as exc:
+            _run_message_dialog(self, Gtk.MessageType.ERROR, Gtk.ButtonsType.OK,
+                                tr('Wiederherstellung fehlgeschlagen.'), str(exc))
+            return
+        self.restored = True
+        self._refresh()
+        self.response(Gtk.ResponseType.CLOSE)
 
 
 def main():

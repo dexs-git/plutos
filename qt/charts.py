@@ -120,10 +120,12 @@ class TrendChartWidget(_BaseChart):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.data = []  # Liste von dicts {month, income, expense}
+        self.data = []  # Liste von dicts {month, income, expense[, prev_income, prev_expense]}
+        self.show_previous = False  # Vorjahreswerte als Marker einblenden
 
-    def set_data(self, data):
+    def set_data(self, data, show_previous=False):
         self.data = data
+        self.show_previous = show_previous
         self.update()
 
     def paintEvent(self, event):
@@ -142,7 +144,10 @@ class TrendChartWidget(_BaseChart):
         plot_w = max(10, width - margin_left - margin_right)
         plot_h = max(10, height - margin_top - margin_bottom)
 
-        max_val = max([d["income"] for d in self.data] + [d["expense"] for d in self.data] + [1])
+        values = [d["income"] for d in self.data] + [d["expense"] for d in self.data] + [1]
+        if self.show_previous:
+            values += [d.get("prev_income", 0) for d in self.data] + [d.get("prev_expense", 0) for d in self.data]
+        max_val = max(values)
 
         pen = QPen(fg)
         pen.setColor(QColor(fg.red(), fg.green(), fg.blue(), 110))
@@ -173,6 +178,15 @@ class TrendChartWidget(_BaseChart):
             painter.setBrush(RED)
             painter.drawRect(QRectF(x0 + bar_w + 3, height - margin_bottom - expense_h,
                                      bar_w, expense_h))
+
+            if self.show_previous:
+                marker = QPen(QColor(fg.red(), fg.green(), fg.blue(), 235), 2.4)
+                painter.setPen(marker)
+                for offset, key in ((0, "prev_income"), (bar_w + 3, "prev_expense")):
+                    prev = d.get(key)
+                    if prev:
+                        y = height - margin_bottom - (prev / max_val) * plot_h
+                        painter.drawLine(QPointF(x0 + offset - 2, y), QPointF(x0 + offset + bar_w + 2, y))
 
             painter.setPen(QColor(fg.red(), fg.green(), fg.blue(), 230))
             label = datetime.datetime.strptime(d["month"], "%Y-%m").strftime("%m/%y")
@@ -697,11 +711,12 @@ class BandChartWidget(_BaseChart):
                 painter.drawEllipse(QPointF(px(0), py(s["values"][0])), 3, 3)
                 continue
             path = QPainterPath()
+            offset = s.get("start", 0)   # Reihe beginnt erst beim Index `start` (z. B. Hochrechnung)
             for i, v in enumerate(s["values"]):
                 if i == 0:
-                    path.moveTo(px(i), py(v))
+                    path.moveTo(px(offset + i), py(v))
                 else:
-                    path.lineTo(px(i), py(v))
+                    path.lineTo(px(offset + i), py(v))
             painter.drawPath(path)
 
         x = left

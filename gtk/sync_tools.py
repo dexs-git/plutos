@@ -22,6 +22,11 @@ Zwei Bausteine:
    fehlen). Verarbeitete Dateien wandern nach verarbeitet/, fehlerhafte nach
    fehler/ (mit einer .fehler.txt, die den Grund nennt).
 
+3. STATUS – Plutos schreibt außerdem <Sync-Ordner>/status/status.json und
+   status.html mit den Kennzahlen des aktuellen Zeitraums (Saldo, Kontostand,
+   Budget). Ein Handy-Kurzbefehl liest die Datei aus dem synchronisierten
+   Ordner, ohne dass Plutos dort laufen muss.
+
 Die geräteabhängige Einstellung (Sync-Ordner, Gerätename …) liegt bewusst in
 einer eigenen Datei (sync.json im Datenordner) und NICHT in der Datenbank, damit
 sie nicht von einem Snapshot eines anderen Geräts überschrieben wird."""
@@ -70,6 +75,7 @@ class SyncConfig:
         self.loaded = dict(data.get("loaded", {}))     # Geräte-ID -> geladener Stand
         self.ignored = dict(data.get("ignored", {}))   # Geräte-ID -> ignorierter Stand
         self.auto_import_inbox = bool(data.get("auto_import_inbox", True))
+        self.write_status = bool(data.get("write_status", True))        # status/status.json + .html für Kurzbefehle
         self.check_updates = bool(data.get("check_updates", True))      # Update-Hinweis beim Start
         self.update_skipped = data.get("update_skipped", "") or ""      # übersprungene Version (Tag)
         try:
@@ -86,6 +92,7 @@ class SyncConfig:
             "last_saved_at": self.last_saved_at, "loaded": self.loaded,
             "ignored": self.ignored, "auto_import_inbox": self.auto_import_inbox,
             "processed_keep_days": self.processed_keep_days,
+            "write_status": self.write_status,
             "check_updates": self.check_updates, "update_skipped": self.update_skipped,
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -143,6 +150,147 @@ def write_snapshot(cfg, store):
     cfg.last_saved_at = saved_at
     cfg.save()
     return final
+
+
+# ---------------------------------------------------------------------------
+# Status für Kurzbefehle (status.json / status.html)
+# ---------------------------------------------------------------------------
+
+STATUS_DIR = "status"
+
+
+def _eur(value, signed=False):
+    """1234.5 -> '1.234,50 €' (deutsch), optional mit Vorzeichen."""
+    if value is None:
+        return "–"
+    text = f"{abs(value):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    sign = "-" if value < -0.004 else ("+" if signed and value > 0.004 else "")
+    return f"{sign}{text} €"
+
+
+def build_status(store, today=None, now=None):
+    """Kennzahlen des laufenden Zeitraums (Kalendermonat oder Zahltag-Zyklus,
+    je nach Einstellung) als dict – Grundlage von status.json/status.html.
+    Sparbeiträge zählen wie in Plutos nicht als Ausgabe; `gespart` nennt sie
+    getrennt. kontostand/gesamtvermoegen sind None ohne Startguthaben."""
+    today = today or datetime.date.today()
+    now = now or datetime.datetime.now()
+    key = store.current_period(today)
+    start, end = store.period_bounds(key)
+    summary = store.month_summary(key)
+    saved = store.conn.execute(
+        "SELECT COALESCE(SUM(-amount), 0) FROM transactions WHERE date >= ? AND date < ? AND amount < 0 "
+        "AND category_id IN (SELECT id FROM categories WHERE is_savings = 1)", (start, end)).fetchone()[0]
+    last_day = datetime.date.fromisoformat(end) - datetime.timedelta(days=1)
+    income, expense = round(float(summary["income"]), 2), round(float(summary["expense"]), 2)
+    balance = store.get_current_account_balance(today.isoformat())
+    breakdown = store.get_balance_breakdown()
+    rows = [r for r in store.budget_overview(key) if r["limit_amount"]]
+    budget = None
+    if rows:
+        limit = round(sum(r["limit_amount"] for r in rows), 2)
+        spent = round(sum(r["spent"] for r in rows), 2)
+        budget = {"limit": limit, "ausgegeben": spent, "rest": round(limit - spent, 2)}
+    status = {
+        "version": 1,
+        "stand": now.replace(microsecond=0).isoformat(),
+        "zeitraum": key,
+        "zeitraum_von": start,
+        "zeitraum_bis": last_day.isoformat(),
+        "einnahmen": income,
+        "ausgaben": expense,
+        "saldo": round(income - expense, 2),
+        "gespart": round(float(saved), 2),
+        "kontostand": None if balance is None else round(float(balance), 2),
+        "gesamtvermoegen": None if breakdown is None else round(float(breakdown["total"]), 2),
+        "budget_limit": budget["limit"] if budget else None,
+        "budget_ausgegeben": budget["ausgegeben"] if budget else None,
+        "budget_rest": budget["rest"] if budget else None,
+    }
+    parts = [f"Saldo {_eur(status['saldo'], True)}"]
+    if status["kontostand"] is not None:
+        parts.append(f"Kontostand {_eur(status['kontostand'])}")
+    if budget:
+        parts.append(f"Budget übrig {_eur(budget['rest'])}")
+    status["text"] = " · ".join(parts)
+    return status
+
+
+def _status_html(st):
+    def esc(text):
+        return (str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+    def d(iso):
+        return datetime.date.fromisoformat(iso).strftime("%d.%m.%Y")
+
+    def row(label, value, cls=""):
+        return f'<tr><td>{esc(label)}</td><td class="n {cls}">{esc(value)}</td></tr>'
+
+    neg = lambda v: "neg" if v is not None and v < -0.004 else ""  # noqa: E731
+    rows = [row("Einnahmen", _eur(st["einnahmen"])), row("Ausgaben", _eur(st["ausgaben"])),
+            row("Saldo", _eur(st["saldo"], True), neg(st["saldo"]) + " big")]
+    if st["gespart"]:
+        rows.append(row("Davon zusätzlich gespart", _eur(st["gespart"])))
+    if st["kontostand"] is not None:
+        rows.append(row("Kontostand", _eur(st["kontostand"]), neg(st["kontostand"])))
+        rows.append(row("Gesamtvermögen", _eur(st["gesamtvermoegen"]), neg(st["gesamtvermoegen"])))
+    if st["budget_limit"] is not None:
+        rows.append(row("Budget", f"{_eur(st['budget_ausgegeben'])} von {_eur(st['budget_limit'])}"))
+        rows.append(row("Budget übrig", _eur(st["budget_rest"]), neg(st["budget_rest"])))
+    stand = datetime.datetime.fromisoformat(st["stand"]).strftime("%d.%m.%Y %H:%M")
+    return f"""<!doctype html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plutos – Saldo</title>
+<style>
+:root {{ color-scheme: light dark; --fg:#1d1d1f; --bg:#f5f5f7; --card:#fff; --muted:#6e6e73; --neg:#c62828; }}
+@media (prefers-color-scheme: dark) {{ :root {{ --fg:#f5f5f7; --bg:#1c1c1e; --card:#2c2c2e; --muted:#98989d; --neg:#ff6b6b; }} }}
+body {{ margin:0; padding:16px; background:var(--bg); color:var(--fg); font:17px -apple-system, system-ui, sans-serif; }}
+.card {{ max-width:460px; margin:0 auto; background:var(--card); border-radius:16px; padding:18px 20px; }}
+h1 {{ font-size:20px; margin:0 0 2px; }} .sub {{ color:var(--muted); font-size:14px; margin-bottom:14px; }}
+table {{ width:100%; border-collapse:collapse; }} td {{ padding:8px 0; border-top:1px solid rgba(128,128,128,.25); }}
+td.n {{ text-align:right; font-variant-numeric:tabular-nums; }} .big {{ font-size:22px; font-weight:600; }}
+.neg {{ color:var(--neg); }} .foot {{ color:var(--muted); font-size:13px; margin-top:12px; }}
+</style></head><body><div class="card">
+<h1>Plutos</h1>
+<div class="sub">{esc(d(st["zeitraum_von"]))} – {esc(d(st["zeitraum_bis"]))}</div>
+<table>{"".join(rows)}</table>
+<div class="foot">Stand: {esc(stand)} (Zeitpunkt der letzten Aktualisierung am Rechner)</div>
+</div></body></html>
+"""
+
+
+def _atomic_write(path, text):
+    tmp = path.with_name(path.name + ".plutos-tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def write_status(cfg, store, today=None):
+    """Schreibt status.json und status.html in <Sync-Ordner>/status/.
+    Rückgabe: Pfad der JSON-Datei."""
+    if not cfg.sync_enabled:
+        raise ValueError("Kein Sync-Ordner eingestellt.")
+    status = build_status(store, today)
+    folder = Path(cfg.sync_dir) / STATUS_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    _atomic_write(folder / "status.json", json.dumps(status, indent=2, ensure_ascii=False) + "\n")
+    _atomic_write(folder / "status.html", _status_html(status))
+    return folder / "status.json"
+
+
+def refresh_status(cfg, store, force=False):
+    """Schreibt die Statusdateien nur, wenn Sync-Ordner und Option aktiv sind und sich seit
+    dem letzten Schreiben Daten oder der Tag geändert haben (billig genug für einen
+    Timer). Rückgabe: Pfad oder None, wenn nichts zu tun war."""
+    if not (cfg.sync_enabled and cfg.write_status):
+        return None
+    marker = (store.conn.total_changes, datetime.date.today())
+    if not force and getattr(cfg, "_status_marker", None) == marker:
+        return None
+    path = write_status(cfg, store)
+    cfg._status_marker = marker
+    return path
 
 
 def _read_meta(path):

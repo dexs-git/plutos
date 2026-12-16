@@ -138,5 +138,12 @@ win.period_combo.setCurrentIndex(1)
 walk()
 win.period_combo.setCurrentIndex(0)
 walk()
+# Statusdatei für Kurzbefehle: mit Sync-Ordner entstehen status.json/status.html
+win.sync_cfg.sync_dir = str(Path(home) / "sync")
+win._refresh_status(force=True)
+_status = Path(home) / "sync" / "status" / "status.json"
+assert _status.exists() and (_status.parent / "status.html").exists(), "Statusdatei fehlt"
+import json as _json  # noqa: E402
+assert "saldo" in _json.loads(_status.read_text(encoding="utf-8"))
 win.close()
 print("SMOKE-OK")

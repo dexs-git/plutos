@@ -1544,3 +1544,9 @@ EN.update({
  "{0} {1}: {2} – in den Vormonaten keine Ausgaben": "{0} {1}: {2} – no spending in the previous months",
  "(inkl. {0} Übertrag)": "(incl. {0} carried over)"
 })
+
+EN.update({
+    "Status für Kurzbefehle: Plutos legt im Sync-Ordner den Unterordner „status“ mit status.json und status.html an (Saldo, Kontostand, Budget des laufenden Zeitraums). Ein Handy-Kurzbefehl kann die Datei lesen – Beispiel siehe docs/SYNC.md. Die Datei enthält Salden im Klartext.":
+        "Status for Shortcuts: Plutos creates a “status” subfolder in the sync folder with status.json and status.html (balance, account balance, budget of the current period). A phone shortcut can read the file – see docs/SYNC.md for an example. The file contains balances in plain text.",
+    "Statusdatei im Sync-Ordner aktuell halten": "Keep status file in the sync folder up to date",
+})

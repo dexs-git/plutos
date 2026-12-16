@@ -58,6 +58,38 @@ Mit `id` wird dieselbe Buchung nie doppelt importiert.
 
 Eingelesene Dateien verschiebt Plutos nach `inbox/verarbeitet/` und räumt sie dort nach einigen Tagen selbst weg (einstellbar).
 
+## Status auf dem Handy abfragen (Saldo per Kurzbefehl)
+
+Plutos hält im Sync-Ordner den Unterordner `status/` aktuell (Einstellungen → Sync, Option „Statusdatei im Sync-Ordner aktuell halten“, standardmäßig an). Er wird beim Start, nach Änderungen (höchstens einmal pro Minute) und beim Beenden geschrieben:
+
+- `status.json` – zum Auslesen per Kurzbefehl
+- `status.html` – dieselben Zahlen als einfache Seite
+
+Die Werte beziehen sich auf den laufenden Zeitraum (Kalendermonat oder Zahltag-Zyklus, je nach Einstellung). Sparbeiträge zählen wie überall in Plutos nicht als Ausgabe.
+
+| Schlüssel | Bedeutung |
+|---|---|
+| `stand` | Zeitpunkt der letzten Aktualisierung (ISO) |
+| `zeitraum`, `zeitraum_von`, `zeitraum_bis` | laufender Zeitraum |
+| `einnahmen`, `ausgaben`, `saldo` | Einnahmen − Ausgaben des Zeitraums |
+| `gespart` | in Sparkategorien gebucht (nicht in `ausgaben`) |
+| `kontostand`, `gesamtvermoegen` | `null` ohne Startguthaben |
+| `budget_limit`, `budget_ausgegeben`, `budget_rest` | `null` ohne Budgets |
+| `text` | fertige Zeile, z. B. `Saldo +1.200,00 € · Kontostand 2.100,00 € · Budget übrig 100,00 €` |
+
+**Kurzbefehl (iOS mit Synctrain):**
+
+1. „Datei abrufen“ → Ordner „Synctrain“ → Pfad `status/status.json` (oder die Aktion „Dateien aus Ordner abrufen“ und die Datei wählen).
+2. „Wörterbuch aus Eingabe abrufen“.
+3. „Wert für `text` im Wörterbuch abrufen“ (oder `saldo`, `kontostand` …).
+4. „Mitteilung anzeigen“, „Ergebnis anzeigen“ oder „Text sprechen“.
+
+Optional als Vorspann: „Ordner erneut scannen“ und „Eine Weile synchronisieren“ von Synctrain, damit der Stand frisch ist. Die Datei zeigt `stand`; ist er alt, hat der Rechner länger nicht geschrieben.
+
+**HTML auf dem iPhone:** Die Aktion „Übersicht“ (Quick Look) kann `status.html` anzeigen. In Safari lässt sich eine Datei aus dem Ordner einer anderen App meist nicht direkt öffnen – deshalb ist die JSON-Variante der verlässliche Weg.
+
+**Hinweis:** Die Datei enthält Salden im Klartext, im Sync-Ordner liegen aber ohnehin die kompletten Datenbank-Snapshots. Gedacht für Geräte, denen du den Ordner ohnehin anvertraust.
+
 ## Nach dem Import
 
 Auf der Übersicht erscheint eine Karte „Neu aus der Inbox“ mit der Zahl der importierten Buchungen. „Anzeigen“ öffnet eine Liste dieser Buchungen. Hat eine davon am selben Tag denselben Betrag wie eine andere Buchung, ist sie als **mögliches Duplikat** markiert – etwa wenn du dieselbe Ausgabe am Handy und am PC erfasst hast. Markierte Zeilen lassen sich dort direkt löschen. Die Karte verschwindet mit „Ausblenden“.

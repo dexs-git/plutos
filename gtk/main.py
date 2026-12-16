@@ -415,6 +415,8 @@ class MainWindow(Gtk.Window):
         if self._startup_messages:
             GLib.timeout_add(400, self._show_startup_messages)
         GLib.timeout_add(1500, self._start_update_check)
+        GLib.timeout_add(2500, lambda: self._refresh_status(force=True) and False)
+        GLib.timeout_add_seconds(60, self._refresh_status_tick)
         
 
     # =====================================================================
@@ -6941,6 +6943,12 @@ class MainWindow(Gtk.Window):
         box.pack_start(keep_row, False, False, 0)
         button(box, tr('Inbox jetzt einlesen'), self._on_import_inbox_now)
 
+        text(box, tr('Status für Kurzbefehle: Plutos legt im Sync-Ordner den Unterordner „status“ mit status.json und status.html an (Saldo, Kontostand, Budget des laufenden Zeitraums). Ein Handy-Kurzbefehl kann die Datei lesen – Beispiel siehe docs/SYNC.md. Die Datei enthält Salden im Klartext.'))
+        self.status_file_check = Gtk.CheckButton(label=tr('Statusdatei im Sync-Ordner aktuell halten'))
+        self.status_file_check.set_active(cfg.write_status)
+        self.status_file_check.connect("toggled", lambda *_: self._save_sync_settings())
+        box.pack_start(self.status_file_check, False, False, 0)
+
         box = section(tr('Darstellung'))
         grid = Gtk.Grid(column_spacing=12, row_spacing=8)
         grid.attach(Gtk.Label(label="Sprache / Language:", xalign=0.0), 0, 0, 1, 1)
@@ -6976,7 +6984,19 @@ class MainWindow(Gtk.Window):
         return scroll
 
     # ----- Synchronisation & Inbox -----------------------------------------
+    def _refresh_status(self, force=False):
+        """Hält status/status.json + status.html im Sync-Ordner aktuell (für Handy-Kurzbefehle)."""
+        try:
+            sync_tools.refresh_status(self.sync_cfg, self.store, force=force)
+        except Exception as exc:
+            print(f"Statusdatei schreiben fehlgeschlagen: {exc}")
+
+    def _refresh_status_tick(self):
+        self._refresh_status()
+        return True
+
     def _on_destroy(self, widget):
+        self._refresh_status(force=True)
         try:
             if self.sync_cfg.sync_enabled:
                 sync_tools.write_snapshot(self.sync_cfg, self.store)
@@ -7059,6 +7079,7 @@ class MainWindow(Gtk.Window):
         cfg.device_name = self.device_name_entry.get_text().strip() or cfg.device_name
         cfg.auto_import_inbox = self.inbox_auto_check.get_active()
         cfg.processed_keep_days = int(self.inbox_keep_spin.get_value())
+        cfg.write_status = self.status_file_check.get_active()
         cfg.save()
         return False
 
@@ -7069,6 +7090,7 @@ class MainWindow(Gtk.Window):
             return
         try:
             path = sync_tools.write_snapshot(self.sync_cfg, self.store)
+            self._refresh_status(force=True)
             self.export_status_label.set_text(tr('Snapshot geschrieben: {0}').format(path))
         except Exception as exc:
             self.export_status_label.set_text(tr('Fehler: {0}').format(exc))

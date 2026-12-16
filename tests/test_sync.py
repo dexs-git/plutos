@@ -173,3 +173,84 @@ def test_inbox_items_duplicates_and_account(env):
     os.utime(bad, (old, old))
     result = st.import_inbox(store, inbox)
     assert result["errors"] and "Konto" in result["errors"][0][1]
+
+
+# -- Status für Kurzbefehle ---------------------------------------------------------------
+
+def _status_setup(env):
+    db, st, tmp = env
+    store = _store(db, tmp / "s.db")
+    cfg = st.SyncConfig(tmp / "sync.json")
+    cfg.sync_dir = str(tmp / "sync")
+    inc = store.get_or_create_category("Gehalt", "einnahme", "•")
+    out = store.get_or_create_category("Miete", "ausgabe", "•")
+    inc, out = (inc["id"] if hasattr(inc, "keys") else inc), (out["id"] if hasattr(out, "keys") else out)
+    return db, st, tmp, store, cfg, inc, out
+
+
+def test_status_values_and_files(env):
+    import datetime
+    db, st, tmp, store, cfg, inc, out = _status_setup(env)
+    today = datetime.date(2026, 6, 15)
+    sav = store.add_category("Rücklage", "ausgabe", is_savings=True)
+    store.set_starting_balance(1000.0, "2026-06-01")
+    store.add_transaction("2026-06-02", 2000.0, inc, "Gehalt")
+    store.add_transaction("2026-06-03", -800.0, out, "Miete")
+    store.add_transaction("2026-06-04", -100.0, sav, "Sparen")
+    store.set_budget(out, "2026-06", 900.0)
+    status = st.build_status(store, today=today)
+    assert status["zeitraum"] == "2026-06" and status["zeitraum_von"] == "2026-06-01"
+    assert status["zeitraum_bis"] == "2026-06-30"
+    assert status["einnahmen"] == 2000.0 and status["ausgaben"] == 800.0   # Sparbeitrag ist keine Ausgabe
+    assert status["saldo"] == 1200.0 and status["gespart"] == 100.0
+    assert status["kontostand"] == 2100.0                                  # 1000 + 2000 - 800 - 100
+    assert status["budget_rest"] == 100.0
+    assert status["text"] == "Saldo +1.200,00 € · Kontostand 2.100,00 € · Budget übrig 100,00 €"
+    path = st.write_status(cfg, store, today=today)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["saldo"] == 1200.0 and data["version"] == 1
+    html = (path.parent / "status.html").read_text(encoding="utf-8")
+    assert "<!doctype html>" in html and "1.200,00 €" in html and "Plutos" in html
+    assert not list(path.parent.glob("*.plutos-tmp"))
+
+
+def test_status_without_balance_or_budget(env):
+    db, st, tmp, store, cfg, inc, out = _status_setup(env)
+    status = st.build_status(store)
+    assert status["kontostand"] is None and status["budget_limit"] is None
+    assert status["saldo"] == 0.0 and status["text"] == "Saldo 0,00 €"
+    st.write_status(cfg, store)   # darf mit None-Werten nicht scheitern (HTML)
+
+
+def test_status_html_escapes_and_marks_negative(env):
+    import datetime
+    db, st, tmp, store, cfg, inc, out = _status_setup(env)
+    store.add_transaction(datetime.date.today().isoformat(), -50.0, out, "<b>x</b>")
+    html = st._status_html(st.build_status(store))
+    assert "<b>" not in html and 'class="n neg' in html
+
+
+def test_refresh_status_only_on_change_and_respects_options(env):
+    db, st, tmp, store, cfg, inc, out = _status_setup(env)
+    folder = Path(cfg.sync_dir) / "status"
+    cfg.write_status = False
+    assert st.refresh_status(cfg, store) is None and not folder.exists()
+    cfg.write_status = True
+    assert st.refresh_status(cfg, store) is not None
+    assert st.refresh_status(cfg, store) is None                  # nichts geändert
+    store.add_transaction("2026-06-05", -5.0, out, "x")
+    assert st.refresh_status(cfg, store) is not None              # Datenänderung
+    assert st.refresh_status(cfg, store, force=True) is not None  # erzwingen
+    cfg.sync_dir = ""
+    assert st.refresh_status(cfg, store, force=True) is None      # ohne Sync-Ordner nichts
+    with pytest.raises(ValueError):
+        st.write_status(cfg, store)
+
+
+def test_status_option_persists_in_config(env):
+    db, st, tmp = env
+    cfg = st.SyncConfig(tmp / "c.json")
+    assert cfg.write_status is True
+    cfg.write_status = False
+    cfg.save()
+    assert st.SyncConfig(tmp / "c.json").write_status is False

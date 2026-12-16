@@ -250,6 +250,10 @@ class MainWindow(QMainWindow):
             print(f"Sync beim Start fehlgeschlagen: {exc}")
         self.update_found.connect(self._on_update_found)
         QTimer.singleShot(1500, self._start_update_check)
+        QTimer.singleShot(2500, lambda: self._refresh_status(force=True))
+        self._status_timer = QTimer(self)
+        self._status_timer.timeout.connect(self._refresh_status)
+        self._status_timer.start(60_000)
 
         self.selected_day = datetime.date.today()
         self.stats_month = datetime.datetime.strptime(self.store.current_period(), "%Y-%m").date()
@@ -3992,7 +3996,15 @@ class MainWindow(QMainWindow):
             self._startup_messages.extend(lines)
         return result, lines
 
+    def _refresh_status(self, force=False):
+        """Hält status/status.json + status.html im Sync-Ordner aktuell (für Handy-Kurzbefehle)."""
+        try:
+            sync_tools.refresh_status(self.sync_cfg, self.store, force=force)
+        except Exception as exc:
+            print(f"Statusdatei schreiben fehlgeschlagen: {exc}")
+
     def closeEvent(self, event):
+        self._refresh_status(force=True)
         try:
             if self.sync_cfg.sync_enabled:
                 sync_tools.write_snapshot(self.sync_cfg, self.store)
@@ -4017,6 +4029,7 @@ class MainWindow(QMainWindow):
         cfg.device_name = self.device_name_edit.text().strip() or cfg.device_name
         cfg.auto_import_inbox = self.inbox_auto_check.isChecked()
         cfg.processed_keep_days = self.inbox_keep_spin.value()
+        cfg.write_status = self.status_file_check.isChecked()
         cfg.save()
 
     def _on_snapshot_now(self):
@@ -4026,6 +4039,7 @@ class MainWindow(QMainWindow):
             return
         try:
             path = sync_tools.write_snapshot(self.sync_cfg, self.store)
+            self._refresh_status(force=True)
             self.export_status_label.setText(tr('Snapshot geschrieben: {0}').format(path))
         except Exception as exc:
             self.export_status_label.setText(tr('Fehler: {0}').format(exc))
@@ -4180,6 +4194,12 @@ class MainWindow(QMainWindow):
         keep_row.addStretch()
         lay.addLayout(keep_row)
         button(lay, tr('Inbox jetzt einlesen'), self._on_import_inbox_now)
+
+        text(lay, tr('Status für Kurzbefehle: Plutos legt im Sync-Ordner den Unterordner „status“ mit status.json und status.html an (Saldo, Kontostand, Budget des laufenden Zeitraums). Ein Handy-Kurzbefehl kann die Datei lesen – Beispiel siehe docs/SYNC.md. Die Datei enthält Salden im Klartext.'))
+        self.status_file_check = QCheckBox(tr('Statusdatei im Sync-Ordner aktuell halten'))
+        self.status_file_check.setChecked(cfg.write_status)
+        self.status_file_check.toggled.connect(lambda _: self._save_sync_settings())
+        lay.addWidget(self.status_file_check)
 
         lay = section(tr('Darstellung'))
         lang_row = QHBoxLayout()
